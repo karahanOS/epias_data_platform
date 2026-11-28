@@ -7,8 +7,12 @@
 -- (The previous comment claiming UTC hours "align correctly" with stg_load_estimation
 -- was wrong — stg_load_estimation uses Turkish hours 1–24 from the `time` field.)
 --
--- Source rows are 15-minute readings (4 per hour: :00/:15/:30/:45), NOT
--- category splits — `forecast`/`generation` are power-like readings (~8-10k,
+-- Source rows are sub-hourly readings, NOT category splits. EPİAŞ changed the
+-- resolution on 2026-05-13: up to 2026-05-12 it is 10-minute (6 per hour, 144/day);
+-- from 2026-05-13 it is 15-minute (4 per hour), but the API never returns
+-- 23:15/23:30/23:45, so hour 23 averages a single 23:00 reading (93 rows/day).
+-- Verified live 2026-11-28. quarter1..quarter4 are zero from 2026-05-13 and unused here.
+-- Readings — `forecast`/`generation` are power-like readings (~8-10k,
 -- matching Turkey's national wind fleet output in MW), not per-quarter energy.
 -- Confirmed via raw Silver sample: 4 consecutive quarter-hours average ~8.4k,
 -- consistent with stg_generation's independently-sourced hourly wind_generation_mwh
