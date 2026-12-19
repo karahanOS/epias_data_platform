@@ -2,7 +2,7 @@
 smf_trainer.py — 2-Stage XGBoost SMF Training Job (direction classifier + price regressor)
 ============================================================================================
 Cadence : Weekly via Airflow — task_id: train_smf_model
-Purpose : Full retraining on all historical data. Saves model artifact to GCS.
+Purpose : Full retraining on all historical data. Saves model artifact to LAKE_ROOT/models.
 Runtime : 10-30 minutes (Optuna adds time on top of base training, x2 for two stages).
 
 Mirrors ptf_trainer.py's structure closely (Optuna + TimeSeriesSplit CV, recency
@@ -26,7 +26,7 @@ training use the OOF variant.
 """
 
 import logging
-import tempfile
+import os
 import warnings
 import joblib
 import numpy as np
@@ -44,7 +44,7 @@ try:
 except ImportError:
     _OPTUNA_AVAILABLE = False
 
-from config import GCP_PROJECT_ID as PROJECT_ID, BQ_GOLD_DATASET as DATASET_ID, GCS_BUCKET, get_bq_client, get_gcs_client
+from config import MODEL_DIR, db
 from smf_features import (
     build_smf_features, DIRECTION_FEATURE_COLS, PRICE_FEATURE_COLS, DIRECTION_CLASSES,
     BlendedDirectionClassifier, OrdinalDirectionClassifier, ordinal_cumulative_to_class_proba,
@@ -55,10 +55,9 @@ warnings.filterwarnings("ignore")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("SMFTrainer")
 
-MODEL_GCS_PATH                = "models/smf_xgb_model.joblib"
-DIRECTION_IMPORTANCE_GCS_PATH = "models/smf_direction_importance.csv"
-PRICE_IMPORTANCE_GCS_PATH     = "models/smf_price_importance.csv"
-LOCAL_TMP                     = tempfile.gettempdir()
+MODEL_PATH                = MODEL_DIR / "smf_xgb_model.joblib"   # read by smf_inference.py
+DIRECTION_IMPORTANCE_PATH = MODEL_DIR / "smf_direction_importance.csv"
+PRICE_IMPORTANCE_PATH     = MODEL_DIR / "smf_price_importance.csv"
 
 OPTUNA_N_TRIALS = 20
 
@@ -100,16 +99,15 @@ _PROBA_COLS = [f"pred_proba_{c.lower()}" for c in DIRECTION_CLASSES]
 def extract_training_data() -> pd.DataFrame:
     """Pull full history from mart_smf_lag_features (Gold layer) for training."""
     logger.info("Pulling full training data from mart_smf_lag_features...")
-    client = get_bq_client()
-
-    query = f"""
+    query = """
         SELECT *
-        FROM `{PROJECT_ID}.{DATASET_ID}.mart_smf_lag_features`
+        FROM mart_smf_lag_features
         WHERE date IS NOT NULL
           AND smf_try IS NOT NULL
         ORDER BY date, hour
     """
-    df = client.query(query).to_dataframe()
+    with db(read_only=True) as con:
+        df = con.execute(query).df()
     logger.info(f"Pulled {len(df):,} rows ({df.memory_usage(deep=True).sum() / 1e6:.1f} MB)")
 
     if "datetime" in df.columns:
@@ -594,16 +592,14 @@ def train_price_regressor(df: pd.DataFrame, oof_proba: pd.DataFrame) -> tuple:
     return model, features, imp_df, metrics
 
 
-# ── GCS UPLOAD ────────────────────────────────────────────────────────────────
+# ── ARTIFACT WRITE ────────────────────────────────────────────────────────────
 
-def upload_to_gcs(local_path: str, gcs_path: str) -> None:
-    # get_gcs_client() (not bare storage.Client()) — matches get_bq_client()'s
-    # credential resolution (config.py's _resolve_credentials): works locally
-    # via credentials/gcp-key.json AND in production via ADC, unlike a bare
-    # storage.Client() call which only works where ADC happens to be configured.
-    bucket = get_gcs_client().bucket(GCS_BUCKET)
-    bucket.blob(gcs_path).upload_from_filename(local_path)
-    logger.info(f"Uploaded {local_path} -> gs://{GCS_BUCKET}/{gcs_path}")
+def _atomic_write(path, write) -> None:
+    """Write to a temp name then rename, so smf_inference never loads a half-written model."""
+    tmp = path.with_name(path.name + ".tmp")
+    write(tmp)
+    os.replace(tmp, path)
+    logger.info(f"Wrote {path}")
 
 
 # ── ENTRYPOINT ────────────────────────────────────────────────────────────────
@@ -632,23 +628,17 @@ def run():
         f"Price MASE: {price_metrics['mase']:.3f}"
     )
 
-    local_model = f"{LOCAL_TMP}/smf_xgb_model.joblib"
-    local_direction_imp = f"{LOCAL_TMP}/smf_direction_importance.csv"
-    local_price_imp     = f"{LOCAL_TMP}/smf_price_importance.csv"
-
-    joblib.dump({
+    MODEL_DIR.mkdir(parents=True, exist_ok=True)
+    artifact = {
         "direction_model":    direction_model,
         "price_model":        price_model,
         "direction_classes":  DIRECTION_CLASSES,
         "direction_features": direction_features,
         "price_features":     price_features,
-    }, local_model)
-    direction_imp.to_csv(local_direction_imp, index=False)
-    price_imp.to_csv(local_price_imp, index=False)
-
-    upload_to_gcs(local_model, MODEL_GCS_PATH)
-    upload_to_gcs(local_direction_imp, DIRECTION_IMPORTANCE_GCS_PATH)
-    upload_to_gcs(local_price_imp, PRICE_IMPORTANCE_GCS_PATH)
+    }
+    _atomic_write(MODEL_PATH, lambda p: joblib.dump(artifact, p))
+    _atomic_write(DIRECTION_IMPORTANCE_PATH, lambda p: direction_imp.to_csv(p, index=False))
+    _atomic_write(PRICE_IMPORTANCE_PATH, lambda p: price_imp.to_csv(p, index=False))
     logger.info("Training job complete.")
 
 

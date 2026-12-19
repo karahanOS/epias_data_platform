@@ -29,9 +29,8 @@ import os
 import numpy as np
 import pandas as pd
 from scipy.stats import norm
-from google.cloud import bigquery
 
-from config import GCP_PROJECT_ID as PROJECT_ID, BQ_GOLD_DATASET as DATASET_ID, get_bq_client
+from config import db
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("SMFTradingSignal")
@@ -39,7 +38,13 @@ logger = logging.getLogger("SMFTradingSignal")
 DEFICIT_MULTIPLIER = 1.03
 SURPLUS_MULTIPLIER = 0.97
 
-BACKTEST_TABLE = f"{PROJECT_ID}.{DATASET_ID}.gold_smf_trading_backtest"
+BACKTEST_TABLE = "gold_smf_trading_backtest"
+_WRITE_COLS = [
+    "date", "hour", "predicted_smf", "predicted_direction", "actual_smf", "ptf_try", "gip_vwap_try",
+    "sigma", "signal_deficit", "signal_surplus", "cost_always_settle", "cost_always_true_up",
+    "cost_follow_signal", "cost_perfect_foresight", "value_always_settle", "value_always_true_up",
+    "value_follow_signal", "value_perfect_foresight",
+]
 
 
 # ── EXPECTED VALUE UNDER UNCERTAINTY ────────────────────────────────────────
@@ -66,14 +71,14 @@ def load_residual_sigma() -> pd.Series:
     stg_smf (not gold_smf_predictions' own join) so it reflects the
     currently-corrected, complete settlement history (see the SMF Silver
     gap fixes earlier this session)."""
-    client = get_bq_client()
-    q = f"""
+    q = """
         SELECT p.predicted_direction, p.predicted_smf, s.smf_try
-        FROM `{PROJECT_ID}.{DATASET_ID}.gold_smf_predictions` p
-        JOIN `{PROJECT_ID}.{DATASET_ID}.stg_smf` s
+        FROM gold_smf_predictions p
+        JOIN stg_smf s
           ON s.date = p.predicted_date AND s.hour = p.hour
     """
-    df = client.query(q).to_dataframe()
+    with db(read_only=True) as con:
+        df = con.execute(q).df()
     df["residual"] = df["smf_try"] - df["predicted_smf"]
 
     sigma = df.groupby("predicted_direction")["residual"].std()
@@ -95,24 +100,24 @@ def load_backtest_frame() -> pd.DataFrame:
     """Every backtested hour with a known real settlement, PTF, and GİP VWAP
     — everything needed to both compute the signal (from predicted_smf) and
     score it against what actually happened (from actual_smf)."""
-    client = get_bq_client()
-    q = f"""
+    q = """
         SELECT
             p.predicted_date AS date, p.hour,
             p.predicted_smf, p.predicted_direction,
             s.smf_try AS actual_smf,
             pr.ptf_try,
             g.gip_vwap_try
-        FROM `{PROJECT_ID}.{DATASET_ID}.gold_smf_predictions` p
-        JOIN `{PROJECT_ID}.{DATASET_ID}.stg_smf` s
+        FROM gold_smf_predictions p
+        JOIN stg_smf s
           ON s.date = p.predicted_date AND s.hour = p.hour
-        JOIN `{PROJECT_ID}.{DATASET_ID}.stg_pricing` pr
+        JOIN stg_pricing pr
           ON pr.date = p.predicted_date AND pr.hour = p.hour
-        JOIN `{PROJECT_ID}.{DATASET_ID}.mart_gip_hourly_reference` g
+        JOIN mart_gip_hourly_reference g
           ON g.date = p.predicted_date AND g.hour = p.hour
         ORDER BY p.predicted_date, p.hour
     """
-    df = client.query(q).to_dataframe()
+    with db(read_only=True) as con:
+        df = con.execute(q).df()
     logger.info(f"Loaded {len(df)} backtest hours with real SMF + PTF + GİP VWAP.")
     return df
 
@@ -222,43 +227,11 @@ def summarize_backtest(df: pd.DataFrame) -> None:
 
 # ── WRITER ────────────────────────────────────────────────────────────────────
 
-_BACKTEST_SCHEMA = [
-    bigquery.SchemaField("date", "DATE", mode="REQUIRED"),
-    bigquery.SchemaField("hour", "INTEGER", mode="REQUIRED"),
-    bigquery.SchemaField("predicted_smf", "FLOAT64", mode="REQUIRED"),
-    bigquery.SchemaField("predicted_direction", "STRING", mode="REQUIRED"),
-    bigquery.SchemaField("actual_smf", "FLOAT64", mode="REQUIRED"),
-    bigquery.SchemaField("ptf_try", "FLOAT64", mode="REQUIRED"),
-    bigquery.SchemaField("gip_vwap_try", "FLOAT64", mode="REQUIRED"),
-    bigquery.SchemaField("sigma", "FLOAT64", mode="REQUIRED"),
-    bigquery.SchemaField("signal_deficit", "STRING", mode="REQUIRED"),
-    bigquery.SchemaField("signal_surplus", "STRING", mode="REQUIRED"),
-    bigquery.SchemaField("cost_always_settle", "FLOAT64", mode="REQUIRED"),
-    bigquery.SchemaField("cost_always_true_up", "FLOAT64", mode="REQUIRED"),
-    bigquery.SchemaField("cost_follow_signal", "FLOAT64", mode="REQUIRED"),
-    bigquery.SchemaField("cost_perfect_foresight", "FLOAT64", mode="REQUIRED"),
-    bigquery.SchemaField("value_always_settle", "FLOAT64", mode="REQUIRED"),
-    bigquery.SchemaField("value_always_true_up", "FLOAT64", mode="REQUIRED"),
-    bigquery.SchemaField("value_follow_signal", "FLOAT64", mode="REQUIRED"),
-    bigquery.SchemaField("value_perfect_foresight", "FLOAT64", mode="REQUIRED"),
-]
-
-_WRITE_COLS = [f.name for f in _BACKTEST_SCHEMA]
-
-
 def write_backtest(df: pd.DataFrame) -> None:
-    client = get_bq_client()
-    dataset_ref = bigquery.DatasetReference(PROJECT_ID, DATASET_ID)
-    table = bigquery.Table(dataset_ref.table("gold_smf_trading_backtest"), schema=_BACKTEST_SCHEMA)
-    table.time_partitioning = bigquery.TimePartitioning(
-        type_=bigquery.TimePartitioningType.DAY, field="date")
-    client.create_table(table, exists_ok=True)
-
-    job = client.load_table_from_dataframe(
-        df[_WRITE_COLS], BACKTEST_TABLE,
-        job_config=bigquery.LoadJobConfig(write_disposition="WRITE_TRUNCATE"),
-    )
-    job.result()
+    """Full replace (was BigQuery WRITE_TRUNCATE)."""
+    with db() as con:
+        con.register("backtest_df", df[_WRITE_COLS])
+        con.execute(f"CREATE OR REPLACE TABLE {BACKTEST_TABLE} AS SELECT * FROM backtest_df")
     logger.info(f"Wrote {len(df)} rows to {BACKTEST_TABLE}")
 
 

@@ -14,22 +14,20 @@ Purpose : Load pre-trained direction+price models from GCS, predict every hour
 import logging
 import os
 import joblib
-import tempfile
+import duckdb
 import pandas as pd
 from datetime import datetime, timezone
-from google.cloud import bigquery
-from google.api_core.exceptions import NotFound
-from config import GCP_PROJECT_ID as PROJECT_ID, BQ_GOLD_DATASET as DATASET_ID, GCS_BUCKET, get_bq_client, get_gcs_client
+from config import MODEL_DIR, db
 from smf_features import build_smf_features, DIRECTION_FEATURE_COLS, PRICE_FEATURE_COLS, DIRECTION_CLASSES
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("SMFInference")
-MODEL_GCS_PATH  = "models/smf_xgb_model.joblib"
-PREDICTIONS_TABLE = f"{PROJECT_ID}.{DATASET_ID}.gold_smf_predictions"
+MODEL_PATH = MODEL_DIR / "smf_xgb_model.joblib"
+PREDICTIONS_TABLE = "gold_smf_predictions"
 
 # Forward (genuinely not-yet-settled) predictions — separate table, same
 # rationale as ptf_inference.py's FORWARD_PREDICTIONS_TABLE.
-FORWARD_PREDICTIONS_TABLE = f"{PROJECT_ID}.{DATASET_ID}.gold_smf_forward_predictions"
+FORWARD_PREDICTIONS_TABLE = "gold_smf_forward_predictions"
 
 # Fixed-horizon snapshot: the prediction each hour first had at
 # <=FORWARD_SNAPSHOT_LEAD_HOURS wall-clock lead time from the current hour,
@@ -62,7 +60,7 @@ FORWARD_PREDICTIONS_TABLE = f"{PROJECT_ID}.{DATASET_ID}.gold_smf_forward_predict
 #    always), hours 2+ out remain live. Table renamed (again) to a
 #    threshold-agnostic name so a future width tweak doesn't need a third
 #    rename: gold_smf_forward_snapshot_7h -> gold_smf_forward_snapshot.
-FORWARD_SNAPSHOT_TABLE = f"{PROJECT_ID}.{DATASET_ID}.gold_smf_forward_snapshot"
+FORWARD_SNAPSHOT_TABLE = "gold_smf_forward_snapshot"
 FORWARD_SNAPSHOT_LEAD_HOURS = 1
 
 # Same lookback as ptf_inference.py — 168 (rolling window) + a day's margin.
@@ -74,15 +72,10 @@ _PROBA_COLS = [f"pred_proba_{c.lower()}" for c in DIRECTION_CLASSES]
 
 # ── MODEL LOADER ──────────────────────────────────────────────────────────────
 
-def load_model_from_gcs() -> dict:
-    """Download the combined direction+price model artifact from GCS."""
-    logger.info(f"Loading model from gs://{GCS_BUCKET}/{MODEL_GCS_PATH}...")
-    # get_gcs_client() (not bare storage.Client()) — see smf_trainer.py's
-    # upload_to_gcs() comment for why.
-    bucket = get_gcs_client().bucket(GCS_BUCKET)
-    with tempfile.NamedTemporaryFile(suffix=".joblib", delete=False) as tmp:
-        bucket.blob(MODEL_GCS_PATH).download_to_filename(tmp.name)
-        artifact = joblib.load(tmp.name)
+def load_model() -> dict:
+    """Load the combined direction+price model artifact written by smf_trainer.py."""
+    logger.info(f"Loading model from {MODEL_PATH}...")
+    artifact = joblib.load(MODEL_PATH)
     logger.info("Model loaded.")
     return artifact  # {"direction_model", "price_model", "direction_classes", "direction_features", "price_features"}
 
@@ -92,16 +85,15 @@ def load_model_from_gcs() -> dict:
 def extract_recent_data() -> pd.DataFrame:
     """Pull only the last LOOKBACK_HOURS rows from mart_smf_lag_features."""
     logger.info(f"Pulling last {LOOKBACK_HOURS} hours from mart_smf_lag_features...")
-    client = get_bq_client()
-
     query = f"""
         SELECT *
-        FROM `{PROJECT_ID}.{DATASET_ID}.mart_smf_lag_features`
+        FROM mart_smf_lag_features
         WHERE date IS NOT NULL AND smf_try IS NOT NULL
         ORDER BY date DESC, hour DESC
         LIMIT {LOOKBACK_HOURS}
     """
-    df = client.query(query).to_dataframe()
+    with db(read_only=True) as con:
+        df = con.execute(query).df()
 
     if "datetime" in df.columns:
         df["datetime"] = pd.to_datetime(df["datetime"], utc=True).dt.tz_localize(None)
@@ -133,18 +125,17 @@ def extract_forward_features() -> pd.DataFrame:
     hour already occurred) — not genuine forecasts at all.
     """
     logger.info("Pulling rows with no real SMF yet from mart_smf_forward_features...")
-    client = get_bq_client()
-
-    query = f"""
+    query = """
         SELECT f.*
-        FROM `{PROJECT_ID}.{DATASET_ID}.mart_smf_forward_features` f
-        LEFT JOIN `{PROJECT_ID}.{DATASET_ID}.mart_smf_realized` r
+        FROM mart_smf_forward_features f
+        LEFT JOIN mart_smf_realized r
           ON r.date = f.date AND r.hour = f.hour
         WHERE r.smf_try IS NULL
-          AND f.datetime > CURRENT_TIMESTAMP()
+          AND f.datetime > CURRENT_TIMESTAMP
         ORDER BY f.date, f.hour
     """
-    df = client.query(query).to_dataframe()
+    with db(read_only=True) as con:
+        df = con.execute(query).df()
 
     if df.empty:
         logger.info("No genuinely future rows available yet.")
@@ -248,43 +239,18 @@ def _predict_both_stages(artifact: dict, X_direction: pd.DataFrame) -> pd.DataFr
 
 # ── PREDICTION WRITER ─────────────────────────────────────────────────────────
 
-_PREDICTIONS_SCHEMA = [
-    bigquery.SchemaField("predicted_date",  "DATE",      mode="REQUIRED"),
-    bigquery.SchemaField("hour",            "INTEGER",   mode="REQUIRED"),
-    bigquery.SchemaField("predicted_smf",   "FLOAT64",   mode="REQUIRED"),
-    bigquery.SchemaField("predicted_direction", "STRING", mode="REQUIRED"),
-    bigquery.SchemaField("proba_energy_deficit",  "FLOAT64", mode="REQUIRED"),
-    bigquery.SchemaField("proba_energy_surplus",  "FLOAT64", mode="REQUIRED"),
-    bigquery.SchemaField("proba_in_balance",      "FLOAT64", mode="REQUIRED"),
-    bigquery.SchemaField("predicted_at",    "TIMESTAMP", mode="REQUIRED"),
-]
+_PREDICTIONS_DDL = """
+    predicted_date DATE NOT NULL, hour INTEGER NOT NULL, predicted_smf DOUBLE NOT NULL,
+    predicted_direction VARCHAR NOT NULL, proba_energy_deficit DOUBLE NOT NULL,
+    proba_energy_surplus DOUBLE NOT NULL, proba_in_balance DOUBLE NOT NULL,
+    predicted_at TIMESTAMPTZ NOT NULL
+"""
 
 
-def _ensure_predictions_table(client: bigquery.Client, table_id: str) -> None:
-    dataset_ref = bigquery.DatasetReference(PROJECT_ID, DATASET_ID)
-    table_name  = table_id.rsplit(".", 1)[-1]
-    table_ref   = dataset_ref.table(table_name)
-    table       = bigquery.Table(table_ref, schema=_PREDICTIONS_SCHEMA)
-
-    table.time_partitioning = bigquery.TimePartitioning(
-        type_=bigquery.TimePartitioningType.DAY,
-        field="predicted_date",
-    )
-    table.clustering_fields = ["hour"]
-
-    created = client.create_table(table, exists_ok=True)
-    if created.created is not None:
-        logger.info(f"Created BigQuery table: {table_id}")
-    else:
-        logger.debug(f"Table already exists: {table_id}")
-
-
-def write_prediction_to_bq(predicted_date: pd.Timestamp, row: pd.Series,
+def write_prediction(predicted_date: pd.Timestamp, row: pd.Series,
                            table: str = PREDICTIONS_TABLE) -> None:
     """Idempotent MERGE upsert — same convention as ptf_inference.py's
     write_prediction_to_bq()."""
-    client = get_bq_client()
-    _ensure_predictions_table(client, table)
 
     ts_utc  = predicted_date.tz_localize(None) if predicted_date.tzinfo is None else \
               predicted_date.tz_convert("UTC").tz_localize(None)
@@ -300,7 +266,7 @@ def write_prediction_to_bq(predicted_date: pd.Timestamp, row: pd.Series,
     predicted_at = datetime.now(timezone.utc).isoformat()
 
     merge_sql = f"""
-        MERGE `{table}` T
+        MERGE INTO {table} T
         USING (
             SELECT
                 DATE '{date_str}'          AS predicted_date,
@@ -328,37 +294,20 @@ def write_prediction_to_bq(predicted_date: pd.Timestamp, row: pd.Series,
                     S.proba_energy_deficit, S.proba_energy_surplus, S.proba_in_balance, S.predicted_at)
     """
 
-    job = client.query(merge_sql)
-    job.result()
+    with db() as con:
+        con.execute(f"CREATE TABLE IF NOT EXISTS {table} ({_PREDICTIONS_DDL})")
+        con.execute(merge_sql)
 
-    logger.info(f"Prediction upserted [{table.rsplit('.', 1)[-1]}] — {date_str} hour={hour} "
+    logger.info(f"Prediction upserted [{table}] — {date_str} hour={hour} "
                 f"SMF={row['predicted_smf']:.2f} TRY direction={direction}")
 
 
-_FORWARD_SNAPSHOT_SCHEMA = [
-    bigquery.SchemaField("predicted_date",       "DATE",      mode="REQUIRED"),
-    bigquery.SchemaField("hour",                 "INTEGER",   mode="REQUIRED"),
-    bigquery.SchemaField("predicted_smf",        "FLOAT64",   mode="REQUIRED"),
-    bigquery.SchemaField("predicted_direction",  "STRING",    mode="REQUIRED"),
-    bigquery.SchemaField("proba_energy_deficit", "FLOAT64",   mode="REQUIRED"),
-    bigquery.SchemaField("proba_energy_surplus", "FLOAT64",   mode="REQUIRED"),
-    bigquery.SchemaField("proba_in_balance",     "FLOAT64",   mode="REQUIRED"),
-    bigquery.SchemaField("lead_hours_at_snapshot", "FLOAT64", mode="REQUIRED"),
-    bigquery.SchemaField("snapshotted_at",       "TIMESTAMP", mode="REQUIRED"),
-]
-
-
-def _ensure_forward_snapshot_table(client: bigquery.Client) -> None:
-    dataset_ref = bigquery.DatasetReference(PROJECT_ID, DATASET_ID)
-    table_ref   = dataset_ref.table("gold_smf_forward_snapshot")
-    table       = bigquery.Table(table_ref, schema=_FORWARD_SNAPSHOT_SCHEMA)
-    table.time_partitioning = bigquery.TimePartitioning(
-        type_=bigquery.TimePartitioningType.DAY,
-        field="predicted_date",
-    )
-    created = client.create_table(table, exists_ok=True)
-    if created.created is not None:
-        logger.info(f"Created BigQuery table: {FORWARD_SNAPSHOT_TABLE}")
+_FORWARD_SNAPSHOT_DDL = """
+    predicted_date DATE NOT NULL, hour INTEGER NOT NULL, predicted_smf DOUBLE NOT NULL,
+    predicted_direction VARCHAR NOT NULL, proba_energy_deficit DOUBLE NOT NULL,
+    proba_energy_surplus DOUBLE NOT NULL, proba_in_balance DOUBLE NOT NULL,
+    lead_hours_at_snapshot DOUBLE NOT NULL, snapshotted_at TIMESTAMPTZ NOT NULL
+"""
 
 
 def write_fixed_horizon_snapshot(predicted_date: pd.Timestamp, row: pd.Series,
@@ -371,8 +320,6 @@ def write_fixed_horizon_snapshot(predicted_date: pd.Timestamp, row: pd.Series,
     the exact FORWARD_SNAPSHOT_LEAD_HOURS mark just captures the closest
     lead time still <=FORWARD_SNAPSHOT_LEAD_HOURS once the pipeline
     recovers, rather than losing the snapshot entirely."""
-    client = get_bq_client()
-    _ensure_forward_snapshot_table(client)
 
     ts_utc  = predicted_date.tz_localize(None) if predicted_date.tzinfo is None else \
               predicted_date.tz_convert("UTC").tz_localize(None)
@@ -388,7 +335,7 @@ def write_fixed_horizon_snapshot(predicted_date: pd.Timestamp, row: pd.Series,
     snapshotted_at = datetime.now(timezone.utc).isoformat()
 
     merge_sql = f"""
-        MERGE `{FORWARD_SNAPSHOT_TABLE}` T
+        MERGE INTO {FORWARD_SNAPSHOT_TABLE} T
         USING (
             SELECT
                 DATE '{date_str}'          AS predicted_date,
@@ -410,29 +357,30 @@ def write_fixed_horizon_snapshot(predicted_date: pd.Timestamp, row: pd.Series,
                     S.proba_energy_deficit, S.proba_energy_surplus, S.proba_in_balance,
                     S.lead_hours_at_snapshot, S.snapshotted_at)
     """
-    job = client.query(merge_sql)
-    job.result()
+    with db() as con:
+        con.execute(f"CREATE TABLE IF NOT EXISTS {FORWARD_SNAPSHOT_TABLE} ({_FORWARD_SNAPSHOT_DDL})")
+        inserted = con.execute(merge_sql).fetchone()[0]
 
-    if job.num_dml_affected_rows:
+    if inserted:
         logger.info(f"Fixed-horizon snapshot captured — {date_str} hour={hour} "
                     f"lead={lead_hours:.1f}h SMF={row['predicted_smf']:.2f} TRY")
 
 
 def get_last_predicted_ts() -> pd.Timestamp:
-    client = get_bq_client()
     query = f"""
         SELECT predicted_date, hour
-        FROM `{PREDICTIONS_TABLE}`
+        FROM {PREDICTIONS_TABLE}
         ORDER BY predicted_date DESC, hour DESC
         LIMIT 1
     """
     try:
-        rows = list(client.query(query).result())
-    except NotFound:
+        with db(read_only=True) as con:
+            row = con.execute(query).fetchone()
+    except duckdb.CatalogException:  # table not created yet
         return None
-    if not rows:
+    if row is None:
         return None
-    ts_tr  = pd.Timestamp(rows[0].predicted_date) + pd.Timedelta(hours=int(rows[0].hour))
+    ts_tr  = pd.Timestamp(row[0]) + pd.Timedelta(hours=int(row[1]))
     return ts_tr - _TR_UTC_OFFSET
 
 
@@ -452,7 +400,7 @@ def run_backtest_inference(artifact: dict) -> int:
 
     predictions = _predict_both_stages(artifact, X_batch)
     for ts, row in predictions.iterrows():
-        write_prediction_to_bq(predicted_date=ts, row=row, table=PREDICTIONS_TABLE)
+        write_prediction(predicted_date=ts, row=row, table=PREDICTIONS_TABLE)
 
     logger.info(f"Backtest inference: wrote {len(X_batch)} prediction(s).")
     return len(X_batch)
@@ -469,20 +417,18 @@ def _cleanup_stale_forward_predictions() -> int:
     data), not a genuine forward-looking horizon. See
     write_fixed_horizon_snapshot() / FORWARD_SNAPSHOT_TABLE for the
     replacement, which captures a real fixed-lead-time prediction instead."""
-    client = get_bq_client()
     delete_sql = f"""
-        DELETE FROM `{FORWARD_PREDICTIONS_TABLE}` p
+        DELETE FROM {FORWARD_PREDICTIONS_TABLE} p
         WHERE EXISTS (
-            SELECT 1 FROM `{PROJECT_ID}.{DATASET_ID}.mart_smf_realized` r
+            SELECT 1 FROM mart_smf_realized r
             WHERE r.date = p.predicted_date AND r.hour = p.hour
         )
     """
     try:
-        job = client.query(delete_sql)
-        job.result()
-    except NotFound:
+        with db() as con:
+            n = con.execute(delete_sql).fetchone()[0]
+    except duckdb.CatalogException:  # table not created yet
         return 0
-    n = job.num_dml_affected_rows or 0
     if n:
         logger.info(f"Cleaned up {n} stale forward prediction(s) now covered by mart_smf_realized.")
     return n
@@ -515,7 +461,7 @@ def run_forward_forecast(artifact: dict) -> int:
     # own publish lag.
     anchor_ts = pd.Timestamp.now(tz="UTC").tz_localize(None)
     for ts, row in predictions.iterrows():
-        write_prediction_to_bq(predicted_date=ts, row=row, table=FORWARD_PREDICTIONS_TABLE)
+        write_prediction(predicted_date=ts, row=row, table=FORWARD_PREDICTIONS_TABLE)
 
         lead_hours = (ts - anchor_ts) / pd.Timedelta(hours=1)
         if lead_hours <= FORWARD_SNAPSHOT_LEAD_HOURS:
@@ -526,7 +472,7 @@ def run_forward_forecast(artifact: dict) -> int:
 
 
 def run():
-    artifact = load_model_from_gcs()
+    artifact = load_model()
 
     n_backtest = run_backtest_inference(artifact)
     n_forward  = run_forward_forecast(artifact)
