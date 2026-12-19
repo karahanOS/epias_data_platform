@@ -7,11 +7,11 @@ x-airflow-common: &airflow-common
     AIRFLOW__CORE__FERNET_KEY: ''
     AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
     # Allow up to 15 minutes of DB connectivity loss before declaring a task
-    # a zombie. The ML training task (BigQuery + XGBoost) legitimately runs
+    # a zombie. The ML training task (DuckDB + XGBoost) legitimately runs
     # 10-20 minutes and must not be killed by transient Docker DNS blips.
     AIRFLOW__SCHEDULER__SCHEDULER_ZOMBIE_TASK_THRESHOLD: '900'
     PYTHONPATH: /opt/airflow/src
-    GOOGLE_APPLICATION_CREDENTIALS: /opt/airflow/credentials/gcp-key.json
+    LAKE_ROOT: /opt/airflow/lake          # bronze/ silver/ epias.duckdb models/
     # ADR-0004 (2026-07-27): email_on_failure alerting. GMAIL_APP_PASSWORD comes
     # from .env (never commit the real value) -- a Gmail App Password, not the
     # account password, requires 2FA enabled on the Google account.
@@ -26,10 +26,8 @@ x-airflow-common: &airflow-common
     - ./dags:/opt/airflow/dags
     - ./src:/opt/airflow/src
     - ./logs:/opt/airflow/logs
-    - ./credentials:/opt/airflow/credentials
     - ./epias_dbt:/opt/airflow/epias_dbt
-    - ./spark_jobs:/opt/airflow/spark
-    - /var/run/docker.sock:/var/run/docker.sock
+    - ${LAKE_DIR:-./lake}:/opt/airflow/lake
   user: "${AIRFLOW_UID:-50000}:0"
   networks:
     - epias-net
@@ -62,7 +60,8 @@ services:
     command:
       - bash
       - -c
-      - "airflow db migrate && airflow users create --username admin --firstname Admin --lastname User --role Admin --email admin@example.com --password admin"
+      # `lake` pool: 1 slot = one epias.duckdb writer at a time (see dags/epias_sources.py)
+      - "airflow db migrate && airflow pools set lake 1 'single DuckDB writer' && (airflow users create --username admin --firstname Admin --lastname User --role Admin --email admin@example.com --password \"$${AIRFLOW_ADMIN_PASSWORD:?set AIRFLOW_ADMIN_PASSWORD in .env}\" || true)"
     restart: "no"
 
   airflow-webserver:
@@ -72,7 +71,7 @@ services:
       airflow-init:
         condition: service_completed_successfully
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"   # not public: reach it with ssh -L 8080:localhost:8080
     command:
       - bash
       - -c

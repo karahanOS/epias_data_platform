@@ -23,3 +23,6 @@ __pycache__/
 # Airflow
 logs/
 plugins/.venv/
+
+# local data lake (docker-compose LAKE_DIR default)
+/lake/
