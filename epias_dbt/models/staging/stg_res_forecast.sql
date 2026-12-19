@@ -1,4 +1,4 @@
-{{ config(materialized='incremental', unique_key=['date', 'hour'], incremental_strategy='merge', partition_by={"field": "date", "data_type": "date"}) }}
+{{ config(materialized='table') }}
 
 -- NOTE: bronze_to_silver_res_forecast.py casts every non-date column to DOUBLE,
 -- which turns the 'time' string column into NULL for all rows.  We therefore derive
@@ -6,7 +6,6 @@
 -- time so the key convention matches every other hourly staging model.
 -- (The previous comment claiming UTC hours "align correctly" with stg_load_estimation
 -- was wrong — stg_load_estimation uses Turkish hours 1–24 from the `time` field.)
---
 -- Source rows are sub-hourly readings, NOT category splits. EPİAŞ changed the
 -- resolution on 2026-05-13: up to 2026-05-12 it is 10-minute (6 per hour, 144/day);
 -- from 2026-05-13 it is 15-minute (4 per hour), but the API never returns
@@ -20,14 +19,11 @@
 -- inflating both columns ~4x, which fed mart_renewable_deep.wind_forecast_error
 -- and produced a histogram skewed entirely negative by tens of thousands of MWh.
 SELECT
-    DATE(CAST(date AS TIMESTAMP), 'Asia/Istanbul')                          AS date,
-    EXTRACT(HOUR FROM CAST(date AS TIMESTAMP) AT TIME ZONE 'Asia/Istanbul') AS hour,
-    AVG(CAST(forecast   AS FLOAT64)) AS forecasted_res_mwh,
-    AVG(CAST(generation AS FLOAT64)) AS actual_res_generation_mwh
+  CAST(CAST(CAST(date AS TIMESTAMPTZ) AS TIMESTAMP) AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Istanbul' AS DATE) AS date,
+  EXTRACT(HOUR FROM CAST(date AS TIMESTAMPTZ) AT TIME ZONE 'Asia/Istanbul') AS hour,
+  AVG(CAST(forecast AS DOUBLE)) AS forecasted_res_mwh,
+  AVG(CAST(generation AS DOUBLE)) AS actual_res_generation_mwh
 FROM {{ source('silver', 'res_forecast') }}
-
-{% if is_incremental() %}
-WHERE DATE(CAST(date AS TIMESTAMP), 'Asia/Istanbul') >= (SELECT MAX(date) FROM {{ this }})
-{% endif %}
-
-GROUP BY 1, 2
+GROUP BY
+  1,
+  2

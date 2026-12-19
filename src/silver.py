@@ -198,7 +198,7 @@ def write_partitions(con, source: str, sql: str) -> int:
         for part in tmp.glob("year=*/month=*/day=*"):
             target = out / part.relative_to(tmp)
             target.parent.mkdir(parents=True, exist_ok=True)
-            old = target.with_name(target.name + f".old_{uuid.uuid4().hex}")
+            old = target.with_name(f".old_{uuid.uuid4().hex}_{target.name}")  # dot-prefix: not matched by day=* globs
             if target.exists():
                 target.rename(old)
             part.rename(target)

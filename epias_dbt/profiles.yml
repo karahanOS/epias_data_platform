@@ -1,24 +1,12 @@
 epias_dbt:
-  # DBT_TARGET env var overrides this default.
-  # Set DBT_TARGET=prod in Docker/Airflow; leave unset on Windows (falls back to dev).
-  target: "{{ env_var('DBT_TARGET', 'dev') }}"
+  target: "{{ env_var('DBT_TARGET', 'prod') }}"
   outputs:
-    # 1. Local Windows development
-    dev:
-      type: bigquery
-      method: service-account
-      project: epias-data-platform
-      dataset: epias_gold
-      threads: 4
-      keyfile: C:\epias_data_platform\credentials\gcp-key.json
-      location: EU
-
-    # 2. Airflow / Docker (Linux)
+    # One DuckDB file next to the Parquet lake (Airflow container: /opt/airflow/lake).
     prod:
-      type: bigquery
-      method: service-account
-      project: epias-data-platform
-      dataset: epias_gold
+      type: duckdb
+      path: "{{ env_var('LAKE_ROOT', '/opt/airflow/lake') }}/epias.duckdb"
+      schema: main
       threads: 4
-      keyfile: /opt/airflow/credentials/gcp-key.json
-      location: EU
+      settings:
+        # Silver timestamps are UTC; models convert to Europe/Istanbul explicitly.
+        TimeZone: UTC
