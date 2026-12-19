@@ -17,16 +17,15 @@ Usage:
 from __future__ import annotations
 
 import logging
-import os
 import shutil
 import sys
 import uuid
 from datetime import datetime, timedelta
-from pathlib import Path
 
 import duckdb
 
-LAKE_ROOT = Path(os.environ.get("LAKE_ROOT", "/opt/airflow/lake"))
+from config import LAKE_ROOT
+
 logger = logging.getLogger("silver")
 
 ALL = "*"  # double = (ALL, {except...}) → cast every other column to DOUBLE

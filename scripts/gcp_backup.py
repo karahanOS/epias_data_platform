@@ -4,16 +4,21 @@ Read-only on GCP except writing new objects under gs://epias-data-lake/export/. 
 import json, sys, warnings
 from pathlib import Path
 warnings.filterwarnings("ignore")
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from config import get_bq_client, get_gcs_client, GCP_PROJECT_ID, GCS_BUCKET
-from google.cloud import bigquery
+from google.cloud import bigquery, storage
+from google.oauth2 import service_account
+
+# src/config.py no longer knows GCP (DuckDB migration) — this script carries its own clients.
+GCP_PROJECT_ID, GCS_BUCKET = "epias-data-platform", "epias-data-lake"
+_creds = service_account.Credentials.from_service_account_file(
+    str(Path(__file__).resolve().parents[1] / "credentials" / "gcp-key.json"))
 import pyarrow.dataset as pads
 
 OUT = Path(r"C:\epias_backup"); OUT.mkdir(exist_ok=True)
 LOCAL = OUT / "gcs" / GCS_BUCKET
 EXPORT_PREFIX = "export"
 step = sys.argv[1]
-bq, gcs = get_bq_client(), get_gcs_client()
+bq = bigquery.Client(project=GCP_PROJECT_ID, credentials=_creds)
+gcs = storage.Client(project=GCP_PROJECT_ID, credentials=_creds)
 bucket = gcs.bucket(GCS_BUCKET)
 
 if step == "inventory":

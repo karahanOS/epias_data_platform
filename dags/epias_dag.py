@@ -1,7 +1,7 @@
 """
 EPIAS Medallion Pipeline v3
 ============================
-Mimari  : Bronze (raw GCS) → Silver (Spark/parquet) → BigQuery (External) → Gold (dbt) → ML (XGBoost)
+Mimari  : Bronze (parquet) → Silver (DuckDB, src/silver.py) → Gold (dbt-duckdb) → ML (XGBoost)
 Zamanlama: iki DAG (2026-12-20, SMF-first split)
   - epias_medallion_pipeline_v3: saatlik, sadece SMF_HOURLY_SOURCES + SMF dbt lineage
   - epias_daily_pipeline       : günlük 03:30 UTC, diğer kaynaklar + weather + fx, tam dbt build
@@ -15,21 +15,17 @@ import sys
 from datetime import datetime, timedelta
 from typing import Dict, Tuple
 
-import pandas as pd
 from airflow import DAG
 from airflow.operators.python import PythonOperator
 from airflow.operators.bash import BashOperator
-# Silver layer runs on Dataproc Serverless (ADR-0002), consolidated into
-# DATAPROC_POOL_SIZE batches instead of one per source (ADR-0003) — see
-# epias_sources.group_sources / make_silver_batch_task.
 from epias_sources import (
     EPIAS_SOURCES,
     DBT_EXCLUDE_PENDING_BACKFILL,
     SMF_HOURLY_SOURCES,
     SMF_DBT_SELECT,
     SMF_DBT_EXCLUDE_DAILY_ONLY,
-    group_sources,
-    make_silver_batch_task,
+    LAKE_POOL,
+    make_silver_task,
 )
 
 # ── MODÜL YOLU ────────────────────────────────────────────────────────────────
@@ -38,14 +34,14 @@ try:
     from epias_client import EPIASClient
     from weather_client import WeatherClient
     from fx_client import FXClient
-    from silver_lookback_fix import fix_smf_partition, fix_system_direction_partition, fix_outages_partition
+    from silver_lookback_fix import LOOKBACK_SOURCES, fix_partition
+    from config import write_bronze
 except ImportError as exc:
     logging.error(f"Modül yükleme hatası: {exc}")
 
 logger = logging.getLogger(__name__)
 
 # ── AYARLAR ───────────────────────────────────────────────────────────────────
-BUCKET_NAME   = "epias-data-lake"
 
 # ── VERİ GECİKME TABLOSU ─────────────────────────────────────────────────────
 DATA_DELAYS: Dict[str, int] = {
@@ -223,7 +219,7 @@ def smf_lookback_silver_fix_callable(**context) -> None:
     propagate through to the staging model).
 
     Runs every hour rather than once daily: cheap (a few small API calls +
-    a GCS parquet overwrite, no Dataproc/Spark involved — see
+    a Bronze overwrite + one-day Silver rebuild — see
     src/silver_lookback_fix.py) and self-heals within ~1h instead of waiting
     for a once-a-day window, with no meaningful added GCP cost either way.
     """
@@ -231,46 +227,20 @@ def smf_lookback_silver_fix_callable(**context) -> None:
     yesterday = (datetime.strptime(ds, "%Y-%m-%d") - timedelta(days=1)).strftime("%Y-%m-%d")
     client = EPIASClient()
 
-    n_smf = fix_smf_partition(client, yesterday)
-    n_dir = fix_system_direction_partition(client, yesterday)
-    n_out = fix_outages_partition(client, yesterday)
-    logger.info(f"Silver lookback fix ({yesterday}): smf={n_smf} rows, "
-                f"system_direction={n_dir} rows, outages={n_out} rows")
+    counts = {src: fix_partition(client, src, yesterday) for src in LOOKBACK_SOURCES}
+    logger.info(f"Silver lookback fix ({yesterday}): {counts}")
 
 
-def save_to_gcs_callable(task_id: str, bucket_path: str, allow_empty: bool = False, **context) -> None:
+def save_bronze_callable(task_id: str, bucket_path: str, allow_empty: bool = False, **context) -> None:
     data = context["ti"].xcom_pull(task_ids=task_id)
 
     if not data:
         if allow_empty:
             return
-        raise ValueError(f"🚨 {task_id} task'ından veri gelmedi, GCS'e yazılamıyor!")
+        raise ValueError(f"🚨 {task_id} task'ından veri gelmedi, Bronze'a yazılamıyor!")
 
-    if isinstance(data, list) and data and isinstance(data[0], list):
-        flat: list = []
-        for sub in data:
-            flat.extend(sub)
-    else:
-        flat = data
-
-    ds       = context["ds"]
-    gcs_path = f"gs://{BUCKET_NAME}/{bucket_path}/{ds}.parquet"
-
-    df = pd.DataFrame(flat)
-
-    # Coerce integer columns to float64 so every daily Bronze file uses DOUBLE
-    # physical type in Parquet.  Without this, pandas infers int64 when all API
-    # values for a column happen to be round numbers (e.g. downRegulationOneCoded=0
-    # or 1 all day).  Spark / BigQuery external tables registered as DOUBLE then
-    # refuse to read those partitions — same fix already present in backfill_chunk.
-    int_cols = df.select_dtypes(include=["int32", "int64"]).columns.tolist()
-    if int_cols:
-        df[int_cols] = df[int_cols].astype("float64")
-
-    for col in df.select_dtypes(include=["datetimetz"]).columns:
-        df[col] = df[col].astype(str)
-
-    df.to_parquet(gcs_path, index=False)
+    ds = context["ds"]
+    write_bronze(data, f"{bucket_path}/{ds}.parquet")  # flattens chunks, ints -> float64
 
 # ── DAG ───────────────────────────────────────────────────────────────────────
 # ADR-0004 (2026-07-27): on_failure_callback only ever logged an error line --
@@ -318,7 +288,7 @@ for _dag_id, _schedule, _wanted, _is_daily in _PIPELINES:
     # reflects the growing day. Made viable by ADR-0003's batch consolidation
     # (~4 min Silver layer instead of ~40 min) fitting well inside the hour.
     # Daily (2026-12-20): 03:30 UTC, so ds = yesterday (a complete day) and the
-    # run avoids most of the hourly DAG's Dataproc slot usage at :00.
+    # run stays clear of the hourly DAG's :00 run.
     schedule_interval=_schedule,
     catchup=False,
     max_active_runs=1,
@@ -330,7 +300,7 @@ for _dag_id, _schedule, _wanted, _is_daily in _PIPELINES:
     # =========================================================================
     # BRONZE LAYER (Sadece Yeni Mimarideki Aktif Kaynaklar)
     # =========================================================================
-    # v[4] = daily_eligible; v[:3] = (method_name, gcs_path, allow_empty)
+    # v[4] = daily_eligible; v[:3] = (method_name, bronze_path, allow_empty)
     ALL_SOURCES = {k: v[:3] for k, v in EPIAS_SOURCES.items() if v[4] and _wanted(k)}
     bronze_dep_tasks: Dict[str, PythonOperator] = {}
 
@@ -338,8 +308,8 @@ for _dag_id, _schedule, _wanted, _is_daily in _PIPELINES:
         # Hava Durumu Özel Akış
         get_weather = PythonOperator(task_id="get_weather", python_callable=get_weather_data_callable)
         save_weather = PythonOperator(
-            task_id="save_weather_to_gcs",
-            python_callable=save_to_gcs_callable,
+            task_id="save_weather",
+            python_callable=save_bronze_callable,
             op_kwargs={"task_id": "get_weather", "bucket_path": "bronze/weather", "allow_empty": False},
         )
         get_weather >> save_weather
@@ -347,8 +317,8 @@ for _dag_id, _schedule, _wanted, _is_daily in _PIPELINES:
         # Döviz Kuru Özel Akışı (TCMB EVDS, needs TCMB_EVDS_API_KEY in .env)
         get_fx = PythonOperator(task_id="get_fx_rates", python_callable=get_fx_data_callable)
         save_fx = PythonOperator(
-            task_id="save_fx_to_gcs",
-            python_callable=save_to_gcs_callable,
+            task_id="save_fx_rates",
+            python_callable=save_bronze_callable,
             op_kwargs={"task_id": "get_fx_rates", "bucket_path": "bronze/fx_rates", "allow_empty": False},
         )
         get_fx >> save_fx
@@ -361,48 +331,31 @@ for _dag_id, _schedule, _wanted, _is_daily in _PIPELINES:
             op_kwargs={"method_name": method},
         )
         save_t = PythonOperator(
-            task_id=f"save_{key}_to_gcs",
-            python_callable=save_to_gcs_callable,
+            task_id=f"save_{key}",
+            python_callable=save_bronze_callable,
             op_kwargs={"task_id": f"get_{key}", "bucket_path": path, "allow_empty": allow_empty},
         )
         get_t >> save_t
         bronze_dep_tasks[key] = save_t
 
     # =========================================================================
-    # SILVER LAYER (Dataproc Serverless, consolidated — ADR-0002 + ADR-0003)
+    # SILVER LAYER (DuckDB) + GOLD (dbt) + ML
     # =========================================================================
-    # All daily sources (incl. weather/fx, which have their own bronze flow but
-    # the same bronze_to_silver_<key>.py job pattern) are grouped into
-    # DATAPROC_POOL_SIZE batches — one shared Spark session per group instead
-    # of one Dataproc batch per source — to amortize cold start (~3-4 min)
-    # across many sources rather than paying it ~24 times. See ADR-0003.
-    all_silver_keys = list(bronze_dep_tasks)
-
-    silver_batch_tasks = []
-    for i, group in enumerate(group_sources(all_silver_keys)):
-        batch_t = make_silver_batch_task(f"silver_batch_{i}", group, ["{{ ds }}"])
-        for key in group:
-            bronze_dep_tasks[key] >> batch_t
-        silver_batch_tasks.append(batch_t)
-
-    # =========================================================================
-    # BIGQUERY BRIDGE & DBT (GOLD) & ML
-    # =========================================================================
-    
-    load_to_bq = BashOperator(
-        task_id='load_silver_to_bigquery',
-        bash_command='python /opt/airflow/src/load_to_bigquery.py',
-    )
+    # One process for every source — DuckDB does a day of all sources in seconds.
+    silver_t = make_silver_task("silver", list(bronze_dep_tasks), "{{ ds }}")
+    for save_t in bronze_dep_tasks.values():
+        save_t >> silver_t
 
     # smf/system_direction lookback correction (2026-08-18, see
     # smf_lookback_silver_fix_callable docstring) — independent of the
-    # Bronze/Silver Dataproc chain (writes directly to Silver's GCS Hive
+    # Bronze/Silver chain (writes directly to Silver's Hive
     # partition via src/silver_lookback_fix.py), only needs to complete
     # before dbt build reads Silver this hour.
     if not _is_daily:
         smf_lookback_fix = PythonOperator(
             task_id='smf_lookback_silver_fix',
             python_callable=smf_lookback_silver_fix_callable,
+            pool=LAKE_POOL,
         )
 
     # ADR-0004 (2026-07-27): dbt run never ran dbt test in production -- the
@@ -428,12 +381,11 @@ for _dag_id, _schedule, _wanted, _is_daily in _PIPELINES:
             + '--exclude ' + ' '.join(DBT_EXCLUDE_PENDING_BACKFILL
                                       + ([] if _is_daily else SMF_DBT_EXCLUDE_DAILY_ONLY))
         ),
+        pool=LAKE_POOL,
     )
 
     # Zinciri Bağlama
-    for batch_t in silver_batch_tasks:
-        batch_t >> load_to_bq
-    load_to_bq >> run_dbt
+    silver_t >> run_dbt
     if not _is_daily:
         smf_lookback_fix >> run_dbt
   globals()[_dag_id] = dag
