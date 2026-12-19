@@ -22,4 +22,4 @@ __pycache__/
 
 # Airflow
 logs/
-plugins/
+plugins/.venv/
