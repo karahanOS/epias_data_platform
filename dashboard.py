@@ -16,7 +16,6 @@ Sayfalar:
 
 import decimal as _decimal
 import os
-import sys
 import logging
 import numpy as np
 import pandas as pd
@@ -24,21 +23,18 @@ import plotly.express as px
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import streamlit as st
-from google.cloud import bigquery, storage
-from google.api_core.exceptions import NotFound as BQNotFound
+import duckdb
 
 logger = logging.getLogger(__name__)
 
 # ── CONSTANTS ─────────────────────────────────────────────────────────────────
-# Import shared GCP config so dashboard stays in sync with the pipeline.
-# Falls back to env-var defaults when running outside the container (local dev).
-try:
-    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "src"))
-    from config import GCP_PROJECT_ID as PROJECT, BQ_GOLD_DATASET as DATASET, GCS_BUCKET
-except ImportError:
-    PROJECT = os.getenv("GCP_PROJECT_ID", "epias-data-platform")
-    DATASET = os.getenv("BQ_GOLD_DATASET", "epias_gold")
-    GCS_BUCKET = os.getenv("GCS_BUCKET", "epias-data-lake")
+# Where src/publish_dashboard.py put one Parquet file per table: r2://bucket/prefix
+# (Streamlit Cloud, with R2 read keys in st.secrets) or a local folder (dev).
+def _setting(key: str, default: str = "") -> str:
+    try:
+        return st.secrets.get(key) or os.getenv(key, default)
+    except Exception:  # no secrets.toml locally
+        return os.getenv(key, default)
 
 # ── PAGE CONFIG ───────────────────────────────────────────────────────────────
 st.set_page_config(
@@ -114,7 +110,7 @@ _DARK_AXIS = dict(gridcolor="rgba(255,255,255,0.05)")
 MONTHS_TR = {1:"Oca",2:"Şub",3:"Mar",4:"Nis",5:"May",6:"Haz",
              7:"Tem",8:"Ağu",9:"Eyl",10:"Eki",11:"Kas",12:"Ara"}
 
-# BigQuery EXTRACT(DAYOFWEEK) → 1=Sun … 7=Sat
+# EXTRACT(DAYOFWEEK)+1 in the SQL below → 1=Sun … 7=Sat (DuckDB itself is 0=Sun)
 DOW_TR = {1:"Paz", 2:"Pzt", 3:"Sal", 4:"Çar", 5:"Per", 6:"Cum", 7:"Cmt"}
 
 # Regulatory / threshold constants — update here when regulations change
@@ -140,39 +136,30 @@ def dark(fig, height=420, **extra):
     fig.update_layout(**DARK_LAYOUT, height=height, xaxis=xaxis, yaxis=yaxis, **extra)
     return fig
 
-# ── BIGQUERY ──────────────────────────────────────────────────────────────────
-@st.cache_resource
-def get_client():
-    try:
-        from google.oauth2 import service_account
-        creds = service_account.Credentials.from_service_account_info(
-            st.secrets["gcp_service_account"]
-        )
-        return bigquery.Client(project=PROJECT, credentials=creds)
-    except Exception:
-        return bigquery.Client(project=PROJECT)
+# ── DATA (DuckDB, in memory) ──────────────────────────────────────────────────
+# shortcut: the publisher overwrites files one by one, so a reload that lands mid-publish
+# can mix two consecutive hours' tables; harmless for this dashboard, fix with a
+# versioned prefix if a page ever joins tables that must agree exactly.
+@st.cache_resource(ttl=3600, show_spinner="Veri yükleniyor...")
+def get_db() -> duckdb.DuckDBPyConnection:
+    root = _setting("DASHBOARD_DATA").rstrip("/")
+    con = duckdb.connect()
+    con.execute("SET TimeZone = 'UTC'")
+    if root.startswith("r2://"):
+        con.execute("CREATE SECRET (TYPE r2, KEY_ID ?, SECRET ?, ACCOUNT_ID ?)",
+                    [_setting("R2_ACCESS_KEY_ID"), _setting("R2_SECRET_ACCESS_KEY"), _setting("R2_ACCOUNT_ID")])
+    for (path,) in con.execute("SELECT file FROM glob(?)", [f"{root}/*.parquet"]).fetchall():
+        name = os.path.basename(path).removesuffix(".parquet")
+        con.execute(f'CREATE TABLE "{name}" AS FROM read_parquet(?)', [path])
+    return con
 
-@st.cache_resource
-def get_gcs_client():
-    try:
-        from google.oauth2 import service_account
-        creds = service_account.Credentials.from_service_account_info(
-            st.secrets["gcp_service_account"]
-        )
-        return storage.Client(project=PROJECT, credentials=creds)
-    except Exception:
-        return storage.Client(project=PROJECT)
+def _run(sql: str) -> pd.DataFrame:
+    return get_db().cursor().execute(sql).df()  # cursor(): one per call, the connection is shared across sessions
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def load_shap_importance(blob_path: str) -> pd.DataFrame:
-    """Fetch a SHAP importance CSV straight from GCS (written by the relevant
-    trainer's weekly retrain via upload_to_gcs) instead of reading a committed
-    models/ directory file, which nothing ever refreshes after the initial
-    commit. smf_trainer.py writes models/smf_direction_importance.csv and
-    models/smf_price_importance.csv."""
-    import io
-    blob = get_gcs_client().bucket(GCS_BUCKET).blob(blob_path)
-    return pd.read_csv(io.BytesIO(blob.download_as_bytes()))
+def load_shap_importance(table: str) -> pd.DataFrame:
+    """SHAP importance CSV written by smf_trainer.py's weekly retrain, published as a table."""
+    return _run(f"FROM {table}")
 
 # NOT persist="disk": Streamlit silently ignores ttl for persisted caches (logs
 # "Persistent cached functions currently don't support TTL"), so a disk-backed
@@ -182,10 +169,10 @@ def load_shap_importance(blob_path: str) -> pd.DataFrame:
 # latest day days after Aug 14 was already in BigQuery). Memory-only + a real
 # ttl still caps BigQuery cost to one call/hour per distinct query, it just
 # also actually expires.
-@st.cache_data(ttl=3600, show_spinner="BigQuery sorgulanıyor...")
+@st.cache_data(ttl=3600, show_spinner="Sorgulanıyor...")
 def query(sql: str) -> pd.DataFrame:
     try:
-        df = get_client().query(sql).to_dataframe()
+        df = _run(sql)
         # ── Numeric type normalisation ────────────────────────────────────────
         # BigQuery returns three flavours of numeric that need fixing:
         #
@@ -214,7 +201,7 @@ def query(sql: str) -> pd.DataFrame:
                 if not first_valid.empty and isinstance(first_valid.iloc[0], _decimal.Decimal):
                     df[col] = pd.to_numeric(s, errors="coerce")
         return df
-    except BQNotFound:
+    except duckdb.CatalogException:
         # Table doesn't exist yet — expected for tables populated by scheduled jobs
         # (e.g. gold_smf_predictions before the first inference run).
         # Return empty silently; callers show context-appropriate messages.
@@ -224,22 +211,23 @@ def query(sql: str) -> pd.DataFrame:
         return pd.DataFrame()
 
 def tbl(mart: str) -> str:
-    return f"`{PROJECT}.{DATASET}.{mart}`"
+    return mart
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def _query_noerr(sql: str) -> pd.DataFrame:
-    """Run a BQ query silently — no st.error() on failure.
+    """Run a query silently — no st.error() on failure.
 
     Used as a schema-probe before a graceful fallback; cached at the same
-    TTL as query() so one BQ call per hour rather than one per render.
+    TTL as query() so one call per hour rather than one per render.
     """
     try:
-        df = get_client().query(sql).to_dataframe()
+        df = _run(sql)
         for col in df.select_dtypes(include="number").columns:
             if pd.api.types.is_extension_array_dtype(df[col].dtype):
                 df[col] = pd.to_numeric(df[col], errors="coerce")
         return df
-    except Exception:
+    except Exception as e:
+        logger.info("schema probe failed, using fallback: %s", e)
         return pd.DataFrame()
 
 # ── DATA FRESHNESS ────────────────────────────────────────────────────────────
@@ -311,7 +299,7 @@ with st.sidebar:
     st.markdown(
         f"<div style='font-size:.7rem;color:#64748b;margin-top:8px;'>"
         f"🕐 Son veri: <b style='color:#10b981'>{_last_updated}</b><br>"
-        f"Kaynak: EPIAŞ Şeffaflık Platformu<br>Pipeline: Airflow → Spark → dbt → BQ"
+        f"Kaynak: EPIAŞ Şeffaflık Platformu<br>Pipeline: Airflow → DuckDB → dbt"
         f"</div>", unsafe_allow_html=True
     )
 
@@ -494,7 +482,7 @@ elif page == "⚖️ Fiyat Analizi":
                cap_proximity_pct, is_zero_price,
                EXTRACT(YEAR FROM date)      AS year,
                EXTRACT(MONTH FROM date)     AS month,
-               EXTRACT(DAYOFWEEK FROM date) AS day_of_week
+               EXTRACT(DAYOFWEEK FROM date) + 1 AS day_of_week
         FROM {tbl('mart_price_analysis')}
         WHERE EXTRACT(YEAR FROM date) = {sel_year}{_month_filter}
         ORDER BY date, hour
@@ -503,7 +491,7 @@ elif page == "⚖️ Fiyat Analizi":
         SELECT date, hour, ptf_try, smf_try, price_spread, season,
                EXTRACT(YEAR FROM date)      AS year,
                EXTRACT(MONTH FROM date)     AS month,
-               EXTRACT(DAYOFWEEK FROM date) AS day_of_week
+               EXTRACT(DAYOFWEEK FROM date) + 1 AS day_of_week
         FROM {tbl('mart_price_analysis')}
         WHERE EXTRACT(YEAR FROM date) = {sel_year}{_month_filter}
         ORDER BY date, hour
@@ -520,7 +508,7 @@ elif page == "⚖️ Fiyat Analizi":
 
     if _price_fallback:
         st.info(
-            "ℹ️  `price_block` ve tavan analizi sütunları henüz BigQuery'de mevcut değil — "
+            "ℹ️  `price_block` ve tavan analizi sütunları henüz veritabanında mevcut değil — "
             "temel analiz gösteriliyor.  "
             "Tam görünüm için dbt'yi yeniden derleyin:  \n"
             "```\ncd epias_dbt && dbt run --full-refresh --select mart_price_analysis\n```"
@@ -753,7 +741,7 @@ elif page == "🌱 Üretim & Yenilenebilir":
         df_ren = query(f"""
             SELECT date, hour, ptf_try, licensed_renewable_mwh, total_unlicensed_mwh,
                    total_green_energy_mwh, residual_load_mwh, total_demand_mwh,
-                   SAFE_DIVIDE(total_green_energy_mwh, total_demand_mwh) AS renewable_ratio,
+                   total_green_energy_mwh / NULLIF(total_demand_mwh, 0) AS renewable_ratio,
                    EXTRACT(YEAR FROM date) AS year
             FROM {tbl('mart_renawable_impact')}
             WHERE EXTRACT(YEAR FROM date) = {sel_year}{_month_filter}
@@ -1288,7 +1276,7 @@ elif page == "🔋 SMF Tahmin & ML":
         SELECT predicted_date, hour, predicted_smf, predicted_direction,
                proba_energy_deficit, proba_energy_surplus, proba_in_balance
         FROM {tbl('gold_smf_predictions')}
-        WHERE predicted_date >= DATE_SUB(CURRENT_DATE(), INTERVAL 90 DAY)
+        WHERE predicted_date >= CURRENT_DATE - INTERVAL 90 DAY
         ORDER BY predicted_date, hour
     """)
     if not df_pred.empty:
@@ -1315,41 +1303,41 @@ elif page == "🔋 SMF Tahmin & ML":
     # live.
     df_window = query(f"""
         WITH spine AS (
-            -- TIMESTAMP_TRUNC(..., HOUR) first -- CURRENT_TIMESTAMP() carries
+            -- date_trunc('hour', ...) first -- CURRENT_TIMESTAMP carries
             -- the current second, so an un-truncated anchor produces spine
             -- points like 12:41:06 instead of 12:00:00, off the clean
             -- (date, hour) grain every joined table actually uses.
-            SELECT ts AS datetime
-            FROM UNNEST(GENERATE_TIMESTAMP_ARRAY(
-                TIMESTAMP_SUB(TIMESTAMP_TRUNC(CURRENT_TIMESTAMP(), HOUR), INTERVAL 7 HOUR),
-                TIMESTAMP_ADD(TIMESTAMP_TRUNC(CURRENT_TIMESTAMP(), HOUR), INTERVAL 16 HOUR),
+            SELECT generate_series AS datetime
+            FROM generate_series(
+                date_trunc('hour', CURRENT_TIMESTAMP) - INTERVAL 7 HOUR,
+                date_trunc('hour', CURRENT_TIMESTAMP) + INTERVAL 16 HOUR,
                 INTERVAL 1 HOUR
-            )) AS ts
+            )
         ),
         spine_keyed AS (
             SELECT
                 datetime,
-                DATE(datetime, 'Asia/Istanbul') AS date,
-                EXTRACT(HOUR FROM DATETIME(datetime, 'Asia/Istanbul')) AS hour
+                CAST(timezone('Europe/Istanbul', datetime) AS DATE) AS date,
+                EXTRACT(HOUR FROM timezone('Europe/Istanbul', datetime)) AS hour
             FROM spine
         ),
         real AS (
             SELECT date, hour, datetime, smf_try AS actual_value
             FROM {tbl('mart_smf_realized')}
-            WHERE date BETWEEN DATE_SUB(CURRENT_DATE('Asia/Istanbul'), INTERVAL 1 DAY)
-                            AND DATE_ADD(CURRENT_DATE('Asia/Istanbul'), INTERVAL 1 DAY)
+            WHERE date BETWEEN CAST(timezone('Europe/Istanbul', CURRENT_TIMESTAMP) AS DATE) - INTERVAL 1 DAY
+                            AND CAST(timezone('Europe/Istanbul', CURRENT_TIMESTAMP) AS DATE) + INTERVAL 1 DAY
         ),
         snapshot AS (
             SELECT predicted_date AS date, hour, predicted_smf AS snapshot_value
             FROM {tbl('gold_smf_forward_snapshot')}
-            WHERE predicted_date BETWEEN DATE_SUB(CURRENT_DATE('Asia/Istanbul'), INTERVAL 1 DAY)
-                                      AND DATE_ADD(CURRENT_DATE('Asia/Istanbul'), INTERVAL 1 DAY)
+            WHERE predicted_date BETWEEN CAST(timezone('Europe/Istanbul', CURRENT_TIMESTAMP) AS DATE) - INTERVAL 1 DAY
+                                      AND CAST(timezone('Europe/Istanbul', CURRENT_TIMESTAMP) AS DATE) + INTERVAL 1 DAY
         ),
         live AS (
             SELECT predicted_date AS date, hour, predicted_smf AS live_value
             FROM {tbl('gold_smf_forward_predictions')}
-            WHERE predicted_date BETWEEN DATE_SUB(CURRENT_DATE('Asia/Istanbul'), INTERVAL 1 DAY)
-                                      AND DATE_ADD(CURRENT_DATE('Asia/Istanbul'), INTERVAL 1 DAY)
+            WHERE predicted_date BETWEEN CAST(timezone('Europe/Istanbul', CURRENT_TIMESTAMP) AS DATE) - INTERVAL 1 DAY
+                                      AND CAST(timezone('Europe/Istanbul', CURRENT_TIMESTAMP) AS DATE) + INTERVAL 1 DAY
         )
         SELECT
             sp.datetime, sp.date, sp.hour,
@@ -1374,7 +1362,7 @@ elif page == "🔋 SMF Tahmin & ML":
             COALESCE(sn.snapshot_value, lv.live_value) AS predicted_value,
             -- An hour that has already started can no longer be "live" in
             -- any real sense: extract_forward_features() (smf_inference.py)
-            -- only re-predicts hours with `datetime > CURRENT_TIMESTAMP()`,
+            -- only re-predicts hours with `datetime > CURRENT_TIMESTAMP`,
             -- so a past hour's row in gold_smf_forward_predictions is just a
             -- stale leftover from before it became past, frozen in practice
             -- even without a formal gold_smf_forward_snapshot row for it (a
@@ -1384,7 +1372,7 @@ elif page == "🔋 SMF Tahmin & ML":
             -- Treat "already past" as frozen regardless of source so the
             -- tooltip never claims a bygone hour "can still change."
             CASE WHEN sn.snapshot_value IS NOT NULL THEN 'snapshot'
-                 WHEN sp.datetime <= CURRENT_TIMESTAMP() THEN 'snapshot'
+                 WHEN sp.datetime <= CURRENT_TIMESTAMP THEN 'snapshot'
                  ELSE 'live'
             END AS predicted_source
         FROM spine_keyed sp
@@ -1718,11 +1706,11 @@ elif page == "🔋 SMF Tahmin & ML":
             st.info("Tahmin ve gerçekleşen veriler eşleştirilemedi.")
 
     # Dual SHAP importance — direction classifier + price regressor, each
-    # fetched fresh from GCS on every weekly retrain (see load_shap_importance).
+    # refreshed on every weekly retrain (see load_shap_importance).
     shap_col1, shap_col2 = st.columns(2)
     with shap_col1:
         try:
-            shap_dir_df = load_shap_importance("models/smf_direction_importance.csv")
+            shap_dir_df = load_shap_importance("smf_direction_importance")
             fig5 = px.bar(shap_dir_df.head(12),
                 x="feature_importance_vals", y="col_name", orientation="h",
                 color="feature_importance_vals", color_continuous_scale="Tealgrn",
@@ -1732,11 +1720,11 @@ elif page == "🔋 SMF Tahmin & ML":
                 yaxis={"categoryorder": "total ascending"},
                 coloraxis_showscale=False)
             st.plotly_chart(fig5, use_container_width=True, key="smf_ml_shap_dir")
-        except BQNotFound:
+        except duckdb.CatalogException:
             st.info("Yön modeli SHAP verisi henüz mevcut değil. smf_trainer.py çalıştırıldıktan sonra görünür.")
     with shap_col2:
         try:
-            shap_price_df = load_shap_importance("models/smf_price_importance.csv")
+            shap_price_df = load_shap_importance("smf_price_importance")
             fig6 = px.bar(shap_price_df.head(12),
                 x="feature_importance_vals", y="col_name", orientation="h",
                 color="feature_importance_vals", color_continuous_scale="Blues",
@@ -1746,7 +1734,7 @@ elif page == "🔋 SMF Tahmin & ML":
                 yaxis={"categoryorder": "total ascending"},
                 coloraxis_showscale=False)
             st.plotly_chart(fig6, use_container_width=True, key="smf_ml_shap_price")
-        except BQNotFound:
+        except duckdb.CatalogException:
             st.info("Fiyat modeli SHAP verisi henüz mevcut değil. smf_trainer.py çalıştırıldıktan sonra görünür.")
 
     # Rolling avg trend
@@ -1875,7 +1863,7 @@ elif page == "💰 Trading Sinyalleri":
         # günlük grafik son 7 güne kırpılıyor (istek: 21 Ağustos'tayken
         # 14-21 Ağustos aralığını göstermesi, tüm geçmişi değil).
         _today_ts = pd.Timestamp(query(
-            "SELECT CURRENT_DATE('Asia/Istanbul') AS today")["today"].iloc[0])
+            "SELECT CAST(timezone('Europe/Istanbul', CURRENT_TIMESTAMP) AS DATE) AS today")["today"].iloc[0])
         by_day_recent = by_day[
             pd.to_datetime(by_day["date"]) >= _today_ts - pd.Timedelta(days=7)
         ]
@@ -1912,7 +1900,7 @@ elif page == "💰 Trading Sinyalleri":
     df_gip_typical = query(f"""
         SELECT hour, AVG(gip_vwap_try) AS gip_typical_try
         FROM {tbl('mart_gip_hourly_reference')}
-        WHERE date >= DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY)
+        WHERE date >= CURRENT_DATE - INTERVAL 7 DAY
         GROUP BY hour
     """)
     df_sigma = query(f"""
@@ -2103,7 +2091,7 @@ elif page == "⚡ GİP & Hava Durumu":
     _gip_has_volume = "total_volume_mwh" in df_gip.columns
     if not _gip_has_volume:
         st.info(
-            "ℹ️  `total_volume_mwh` sütunu BigQuery tablosunda mevcut değil — tablo eski "
+            "ℹ️  `total_volume_mwh` sütunu tabloda mevcut değil — tablo eski "
             "bir şemadan derlenmiş olabilir.  Hacim metrikleri devre dışı.  \n"
             "Çözüm: `cd epias_dbt && dbt run --select mart_gip_company_activity`"
         )
@@ -3115,7 +3103,7 @@ elif page == "⏰ Vardiya Optimizasyonu":
     df_pred_so = query(f"""
         SELECT date AS predicted_date, hour, ptf_try AS predicted_ptf
         FROM {tbl('mart_ptf_realized')}
-        WHERE date >= DATE_SUB(CURRENT_DATE('Asia/Istanbul'), INTERVAL 3 DAY)
+        WHERE date >= CAST(timezone('Europe/Istanbul', CURRENT_TIMESTAMP) AS DATE) - INTERVAL 3 DAY
         ORDER BY date, hour
     """)
     if not df_pred_so.empty:

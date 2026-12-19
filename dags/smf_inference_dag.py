@@ -122,4 +122,14 @@ with DAG(
         execution_timeout=timedelta(minutes=5),
     )
 
+    # Dashboard (Streamlit Cloud) reads these Parquet copies from R2, never epias.duckdb.
+    # all_done: publish whatever is there even if the signal step failed.
+    publish_dashboard = BashOperator(
+        task_id="publish_dashboard",
+        bash_command="python /opt/airflow/src/publish_dashboard.py",
+        execution_timeout=timedelta(minutes=10),
+        trigger_rule="all_done",
+    )
+
     run_inference >> run_trading_signal >> check_freshness
+    run_trading_signal >> publish_dashboard
