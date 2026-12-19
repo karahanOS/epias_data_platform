@@ -1,0 +1,9 @@
+# Lint config used by CI (.github/workflows/ci.yml).
+# Airflow image is apache/airflow:2.8.0 -> Python 3.8.
+target-version = "py38"
+extend-exclude = ["venv", "venv_prod_match", "graphify-out", "epias_dbt", "catboost_info"]
+
+[lint]
+# Real bugs only for now: syntax errors, undefined names, broken comparisons.
+# shortcut: unused imports (F401) etc. not enforced yet; run `ruff check --select F --fix` and widen this when ready.
+select = ["E9", "F63", "F7", "F82"]
