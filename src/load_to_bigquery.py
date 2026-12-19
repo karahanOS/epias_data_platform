@@ -97,6 +97,9 @@ class BQExternalTableManager:
             "dams",
             "outages",
             "weather",
+            # fx_rates was missing here, so silver.fx_rates stayed a native table
+            # (scripts/backfill_fx_rates.py) and never saw the daily Spark output.
+            "fx_rates",
             "sbfgp",  # backfill-only source (daily_eligible=False), missing here — stg_sbfgp couldn't build
             # ADR-0007 (plans/07-company-level-market-activity-kgup.md): same failure
             # mode as sbfgp above — this list isn't derived from EPIAS_SOURCES, so a

@@ -18,9 +18,12 @@ class FXRatesSilverJob(BaseEpiasSparkJob):
             self.logger.warning("FX bronze boş (%s) — silver yazılmıyor.", ds)
             return
 
+        if "eurtry" not in df.columns:  # Bronze files written before EUR/TRY was added
+            df = df.withColumn("eurtry", F.lit(None))
         df = (
             df.withColumn("date",       F.to_date(F.col("date"), "yyyy-MM-dd"))
               .withColumn("usdtry",     F.col("usdtry").cast(DoubleType()))
+              .withColumn("eurtry",     F.col("eurtry").cast(DoubleType()))
               .withColumn("is_ffilled", F.col("is_ffilled").cast(BooleanType()))
               .withColumn("source",     F.col("source").cast(StringType()))
         )

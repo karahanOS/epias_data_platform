@@ -8,6 +8,7 @@
 SELECT
     CAST(date AS DATE)                  AS date,
     CAST(usdtry AS FLOAT64)             AS usdtry,
+    CAST(eurtry AS FLOAT64)             AS eurtry,
     CAST(is_ffilled AS BOOL)            AS is_ffilled
 FROM {{ source('silver', 'fx_rates') }}
 

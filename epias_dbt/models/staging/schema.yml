@@ -440,13 +440,15 @@ models:
         tests: [not_null]
 
   - name: stg_fx_rates
-    description: "Günlük USD/TRY alış kuru — TCMB EVDS (hafta sonu forward-fill dahil)"
+    description: "Günlük USD/TRY ve EUR/TRY alış kuru — TCMB EVDS (uygulandığı güne tarihli, iş günleri)"
     columns:
       - name: date
         tests:
           - unique
           - not_null
       - name: usdtry
+        tests: [not_null]
+      - name: eurtry
         tests: [not_null]
 
   - name: stg_dams

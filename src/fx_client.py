@@ -1,98 +1,83 @@
 """
-fx_client.py — TCMB XML USD/TRY Kur Istemcisi
-================================================
-TCMB'nin gunluk kur XML dosyalarindan resmi USD alis kurunu ceker.
-Endpoint: https://www.tcmb.gov.tr/kurlar/YYYYMM/DDMMYYYY.xml
+fx_client.py — TCMB EVDS USD/TRY + EUR/TRY Kur Istemcisi
+==========================================================
+TCMB EVDS web servisinden resmi doviz alis kurlarini ceker
+(TP.DK.USD.A.YTL, TP.DK.EUR.A.YTL).
 
-API key gerektirmez. Resmi TCMB verileri.
-Hafta sonu / resmi tatil: HTTP 404 doner, bir onceki is gunune gidilir.
+Endpoint: https://evds3.tcmb.gov.tr/igmevdsms-dis/series=...&startDate=DD-MM-YYYY&endDate=...&type=json
+API key HTTP header'inda ("key") gider — URL parametresi degil. Key: TCMB_EVDS_API_KEY (.env).
+
+Tarih semantigi (2026-12-20): EVDS bir kuru UYGULANDIGI gune yazar. D gunu 15:30'da
+ilan edilen kur EVDS'te D+1'e (bir sonraki is gunune) aittir; eski XML kaynagi ise
+ilan gunune (D) yaziyordu. EVDS tarihlemesi saatlik feature join'lerinde sizinti
+yapmaz: D tarihli kur, D'nin 00:00'inda zaten ilan edilmistir.
+Hafta sonu / tatil: EVDS satiri doner ama degerler null.
 """
 from __future__ import annotations  # PEP 585/604 type hints (list[dict], X | None) need this on Python 3.8
 
 import logging
-import requests
+import os
 from datetime import datetime, timedelta
-from xml.etree import ElementTree
+
+import requests
 
 logger = logging.getLogger(__name__)
 
-_TCMB_BASE = "https://www.tcmb.gov.tr/kurlar"
+_EVDS_BASE = "https://evds3.tcmb.gov.tr/igmevdsms-dis"
+_SERIES = {"usdtry": "TP.DK.USD.A.YTL", "eurtry": "TP.DK.EUR.A.YTL"}
+
+
+def parse_items(items: list[dict]) -> list[dict]:
+    """EVDS 'items' -> [{date, usdtry, eurtry, is_ffilled, source}], null (tatil) satirlari atlanir."""
+    rows = []
+    for it in items:
+        vals = {col: it.get(code.replace(".", "_")) for col, code in _SERIES.items()}
+        if vals["usdtry"] is None:
+            continue
+        rows.append({
+            "date":       datetime.strptime(it["Tarih"], "%d-%m-%Y").strftime("%Y-%m-%d"),
+            "usdtry":     float(vals["usdtry"]),
+            "eurtry":     float(vals["eurtry"]) if vals["eurtry"] is not None else None,
+            "is_ffilled": False,
+            "source":     "TCMB_EVDS",
+        })
+    return rows
 
 
 class FXClient:
-    def __init__(self):
+    def __init__(self, api_key: str | None = None):
+        api_key = api_key or os.getenv("TCMB_EVDS_API_KEY")
+        if not api_key:
+            raise RuntimeError("TCMB_EVDS_API_KEY tanimli degil (.env).")
         self.session = requests.Session()
-        self.session.headers.update({"User-Agent": "epias-data-platform/1.0"})
+        self.session.headers.update({"key": api_key, "User-Agent": "epias-data-platform/1.0"})
 
     def get_usdtry(self, date: str) -> list[dict]:
         """
-        Verilen tarih icin USD/TRY alis kurunu doner (YYYY-MM-DD).
-        Tatil/hafta sonu -> geri dogu en fazla 5 is gunu arar.
-        Sonuc her zaman tek elemanli liste [{date, usdtry, is_ffilled}] doner.
+        Verilen tarih (YYYY-MM-DD) icin kurlari doner. Tatil/hafta sonu -> en yakin
+        onceki is gununun kuru, is_ffilled=True. Tek elemanli liste ya da [].
         """
-        for delta in range(6):
-            target = datetime.strptime(date, "%Y-%m-%d") - timedelta(days=delta)
-            result = self._fetch(target)
-            if result is not None:
-                return [{
-                    "date":       date,
-                    "usdtry":     result,
-                    "is_ffilled": delta > 0,
-                    "source":     "TCMB_XML",
-                }]
-
-        logger.error("TCMB XML: %s icin 5 gun geriye gidildi, veri bulunamadi.", date)
-        return []
+        start = (datetime.strptime(date, "%Y-%m-%d") - timedelta(days=10)).strftime("%Y-%m-%d")
+        rows = self.get_usdtry_range(start, date)
+        if not rows:
+            logger.error("EVDS: %s icin son 10 gunde kur bulunamadi.", date)
+            return []
+        last = rows[-1]
+        return [{**last, "date": date, "is_ffilled": last["date"] != date}]
 
     def get_usdtry_range(self, start: str, end: str) -> list[dict]:
-        """
-        Tarih araligi icin tum is-gunu kurlarini ceker.
-        Hafta sonlari otomatik atlanir.
-        """
-        import time
-        rows = []
-        cur = datetime.strptime(start, "%Y-%m-%d")
-        end_dt = datetime.strptime(end, "%Y-%m-%d")
-
-        while cur <= end_dt:
-            # Hafta sonu atla (Pazartesi=0 ... Pazar=6)
-            if cur.weekday() < 5:
-                result = self._fetch(cur)
-                if result is not None:
-                    rows.append({
-                        "date":       cur.strftime("%Y-%m-%d"),
-                        "usdtry":     result,
-                        "is_ffilled": False,
-                        "source":     "TCMB_XML",
-                    })
-                time.sleep(0.15)
-            cur += timedelta(days=1)
-
-        return rows
-
-    def _fetch(self, dt: datetime) -> float | None:
-        """
-        Tek gun icin TCMB XML dosyasini ceker.
-        404 -> tatil/hafta sonu, None doner.
-        """
-        url = f"{_TCMB_BASE}/{dt.strftime('%Y%m')}/{dt.strftime('%d%m%Y')}.xml"
-        try:
-            resp = self.session.get(url, timeout=10)
-            if resp.status_code == 404:
-                return None
-            resp.raise_for_status()
-            root = ElementTree.fromstring(resp.content)
-            for currency in root.findall(".//Currency[@Kod='USD']"):
-                node = currency.find("ForexBuying")
-                if node is not None and node.text and node.text.strip():
-                    return float(node.text.replace(",", "."))
-        except requests.RequestException as exc:
-            logger.warning("TCMB XML hata (%s): %s", dt.strftime("%Y-%m-%d"), exc)
-        return None
+        """Tarih araligindaki tum is-gunu kurlari (USD + EUR), tek istekte."""
+        fmt = lambda d: datetime.strptime(d, "%Y-%m-%d").strftime("%d-%m-%Y")
+        url = (f"{_EVDS_BASE}/series={'-'.join(_SERIES.values())}"
+               f"&startDate={fmt(start)}&endDate={fmt(end)}&type=json")
+        resp = self.session.get(url, timeout=60)
+        resp.raise_for_status()
+        return parse_items(resp.json().get("items", []))
 
 
 if __name__ == "__main__":
-    import json, logging
+    import json
+    from dotenv import load_dotenv
+    load_dotenv()
     logging.basicConfig(level=logging.INFO)
-    client = FXClient()
-    print(json.dumps(client.get_usdtry("2025-01-15"), indent=2))
+    print(json.dumps(FXClient().get_usdtry("2026-09-06"), indent=2))
