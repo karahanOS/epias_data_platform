@@ -2,7 +2,10 @@
 EPIAS Medallion Pipeline v3
 ============================
 Mimari  : Bronze (raw GCS) → Silver (Spark/parquet) → BigQuery (External) → Gold (dbt) → ML (XGBoost)
-Zamanlama: Her gün 05:00 UTC (08:00 TR)
+Zamanlama: iki DAG (2026-12-20, SMF-first split)
+  - epias_medallion_pipeline_v3: saatlik, sadece SMF_HOURLY_SOURCES + SMF dbt lineage
+  - epias_daily_pipeline       : günlük 03:30 UTC, diğer kaynaklar + weather + fx, tam dbt build
+    (günlük cron'da ds = dün, yani tamamlanmış bir günü çeker)
 
 Temizlenmiş, optimize edilmiş ve Predictive Analytics için güncellenmiş üretim hattı.
 """
@@ -22,6 +25,9 @@ from airflow.operators.bash import BashOperator
 from epias_sources import (
     EPIAS_SOURCES,
     DBT_EXCLUDE_PENDING_BACKFILL,
+    SMF_HOURLY_SOURCES,
+    SMF_DBT_SELECT,
+    SMF_DBT_EXCLUDE_DAILY_ONLY,
     group_sources,
     make_silver_batch_task,
 )
@@ -184,11 +190,9 @@ def get_weather_data_callable(**context) -> list:
     return rows
 
 def get_fx_data_callable(**context) -> list:
-    client = FXClient()
-    ds = context["ds"]
-    # T-1: TCMB ~15:30 TR'de yayınlar, DAG 08:00 TR'de çalışır — bir önceki günün kuru alınır
-    target = (datetime.strptime(ds, "%Y-%m-%d") - timedelta(days=1)).strftime("%Y-%m-%d")
-    return client.get_usdtry(target)
+    # Runs in epias_daily_pipeline (ds = yesterday). EVDS dates a rate by the day it applies to,
+    # so this is the rate announced the business day before ds — no look-ahead (see fx_client.py).
+    return FXClient().get_usdtry(context["ds"])
 
 def smf_lookback_silver_fix_callable(**context) -> None:
     """Corrects yesterday's smf/system_direction/outages Silver partition once
@@ -295,8 +299,16 @@ default_args = {
     "execution_timeout":   timedelta(minutes=30),
 }
 
-with DAG(
-    dag_id="epias_medallion_pipeline_v3",
+# (dag_id, schedule, sources, is_daily). Same build code for both; see the
+# SMF_HOURLY_SOURCES note in epias_sources.py for the split.
+_PIPELINES = [
+    ("epias_medallion_pipeline_v3", "0 * * * *",  lambda k: k in SMF_HOURLY_SOURCES,     False),
+    ("epias_daily_pipeline",        "30 3 * * *", lambda k: k not in SMF_HOURLY_SOURCES, True),
+]
+
+for _dag_id, _schedule, _wanted, _is_daily in _PIPELINES:
+  with DAG(
+    dag_id=_dag_id,
     default_args=default_args,
     start_date=datetime(2025, 1, 1),
     # Hourly (ADR-0002 action item 9 + ADR-0003): EPIAS publishes most sources
@@ -305,39 +317,42 @@ with DAG(
     # newly-published hours as the day progresses — Silver's overwrite mode
     # reflects the growing day. Made viable by ADR-0003's batch consolidation
     # (~4 min Silver layer instead of ~40 min) fitting well inside the hour.
-    schedule_interval="0 * * * *",
+    # Daily (2026-12-20): 03:30 UTC, so ds = yesterday (a complete day) and the
+    # run avoids most of the hourly DAG's Dataproc slot usage at :00.
+    schedule_interval=_schedule,
     catchup=False,
     max_active_runs=1,
     max_active_tasks=5,
-    dagrun_timeout=timedelta(hours=1),
-    tags=["epias", "medallion", "dbt", "ml"],
-) as dag:
+    dagrun_timeout=timedelta(hours=2 if _is_daily else 1),
+    tags=["epias", "medallion", "dbt", "ml", "daily" if _is_daily else "smf-hourly"],
+  ) as dag:
 
     # =========================================================================
     # BRONZE LAYER (Sadece Yeni Mimarideki Aktif Kaynaklar)
     # =========================================================================
     # v[4] = daily_eligible; v[:3] = (method_name, gcs_path, allow_empty)
-    ALL_SOURCES = {k: v[:3] for k, v in EPIAS_SOURCES.items() if v[4]}
+    ALL_SOURCES = {k: v[:3] for k, v in EPIAS_SOURCES.items() if v[4] and _wanted(k)}
+    bronze_dep_tasks: Dict[str, PythonOperator] = {}
 
-    # Hava Durumu Özel Akış
-    get_weather = PythonOperator(task_id="get_weather", python_callable=get_weather_data_callable)
-    save_weather = PythonOperator(
-        task_id="save_weather_to_gcs",
-        python_callable=save_to_gcs_callable,
-        op_kwargs={"task_id": "get_weather", "bucket_path": "bronze/weather", "allow_empty": False},
-    )
-    get_weather >> save_weather
+    if _is_daily:
+        # Hava Durumu Özel Akış
+        get_weather = PythonOperator(task_id="get_weather", python_callable=get_weather_data_callable)
+        save_weather = PythonOperator(
+            task_id="save_weather_to_gcs",
+            python_callable=save_to_gcs_callable,
+            op_kwargs={"task_id": "get_weather", "bucket_path": "bronze/weather", "allow_empty": False},
+        )
+        get_weather >> save_weather
 
-    # Döviz Kuru Özel Akışı (TCMB EVDS)
-    get_fx = PythonOperator(task_id="get_fx_rates", python_callable=get_fx_data_callable)
-    save_fx = PythonOperator(
-        task_id="save_fx_to_gcs",
-        python_callable=save_to_gcs_callable,
-        op_kwargs={"task_id": "get_fx_rates", "bucket_path": "bronze/fx_rates", "allow_empty": False},
-    )
-    get_fx >> save_fx
-
-    bronze_save_tasks: Dict[str, PythonOperator] = {}
+        # Döviz Kuru Özel Akışı (TCMB EVDS, needs TCMB_EVDS_API_KEY in .env)
+        get_fx = PythonOperator(task_id="get_fx_rates", python_callable=get_fx_data_callable)
+        save_fx = PythonOperator(
+            task_id="save_fx_to_gcs",
+            python_callable=save_to_gcs_callable,
+            op_kwargs={"task_id": "get_fx_rates", "bucket_path": "bronze/fx_rates", "allow_empty": False},
+        )
+        get_fx >> save_fx
+        bronze_dep_tasks.update(weather=save_weather, fx_rates=save_fx)
 
     for key, (method, path, allow_empty) in ALL_SOURCES.items():
         get_t = PythonOperator(
@@ -351,7 +366,7 @@ with DAG(
             op_kwargs={"task_id": f"get_{key}", "bucket_path": path, "allow_empty": allow_empty},
         )
         get_t >> save_t
-        bronze_save_tasks[key] = save_t
+        bronze_dep_tasks[key] = save_t
 
     # =========================================================================
     # SILVER LAYER (Dataproc Serverless, consolidated — ADR-0002 + ADR-0003)
@@ -361,8 +376,7 @@ with DAG(
     # DATAPROC_POOL_SIZE batches — one shared Spark session per group instead
     # of one Dataproc batch per source — to amortize cold start (~3-4 min)
     # across many sources rather than paying it ~24 times. See ADR-0003.
-    all_silver_keys = list(ALL_SOURCES.keys()) + ["weather", "fx_rates"]
-    bronze_dep_tasks = {**bronze_save_tasks, "weather": save_weather, "fx_rates": save_fx}
+    all_silver_keys = list(bronze_dep_tasks)
 
     silver_batch_tasks = []
     for i, group in enumerate(group_sources(all_silver_keys)):
@@ -385,10 +399,11 @@ with DAG(
     # Bronze/Silver Dataproc chain (writes directly to Silver's GCS Hive
     # partition via src/silver_lookback_fix.py), only needs to complete
     # before dbt build reads Silver this hour.
-    smf_lookback_fix = PythonOperator(
-        task_id='smf_lookback_silver_fix',
-        python_callable=smf_lookback_silver_fix_callable,
-    )
+    if not _is_daily:
+        smf_lookback_fix = PythonOperator(
+            task_id='smf_lookback_silver_fix',
+            python_callable=smf_lookback_silver_fix_callable,
+        )
 
     # ADR-0004 (2026-07-27): dbt run never ran dbt test in production -- the
     # 2026-07-25/26 Silver dedup investigation found ~12 tables silently
@@ -409,7 +424,9 @@ with DAG(
         task_id='run_dbt_gold_models',
         bash_command=(
             'cd /opt/airflow/epias_dbt && dbt build --fail-fast --profiles-dir . --target prod '
-            '--exclude ' + ' '.join(DBT_EXCLUDE_PENDING_BACKFILL)
+            + ('' if _is_daily else '--select ' + ' '.join(SMF_DBT_SELECT) + ' ')
+            + '--exclude ' + ' '.join(DBT_EXCLUDE_PENDING_BACKFILL
+                                      + ([] if _is_daily else SMF_DBT_EXCLUDE_DAILY_ONLY))
         ),
     )
 
@@ -417,4 +434,6 @@ with DAG(
     for batch_t in silver_batch_tasks:
         batch_t >> load_to_bq
     load_to_bq >> run_dbt
-    smf_lookback_fix >> run_dbt
+    if not _is_daily:
+        smf_lookback_fix >> run_dbt
+  globals()[_dag_id] = dag

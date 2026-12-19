@@ -126,9 +126,10 @@ EPIAS_SOURCES: dict[str, tuple[str, str, bool, bool, bool]] = {
     "load_estimation":  ("get_load_estimation_plan",        "bronze/load_estimation",  False, True,  True),
     "outages":          ("get_outages",                     "bronze/outages",          True,  True,  True),
     "dams":             ("get_dams",                        "bronze/dams",             False, True,  True),
-    # daily-only: slow bulk / not historically meaningful
-    "injection":        ("get_injection_quantity",          "bronze/injection",        True,  False, True),
-    "uevcb_list":       ("get_uevcb_list",                  "bronze/uevcb_list",       True,  False, True),
+    # Stopped 2026-12-20 (daily_eligible=False): nothing in Gold or the dashboard reads
+    # them. Existing Silver data is kept; flip back to True to resume ingestion.
+    "injection":        ("get_injection_quantity",          "bronze/injection",        True,  False, False),
+    "uevcb_list":       ("get_uevcb_list",                  "bronze/uevcb_list",       True,  False, False),
     # unlicensed: backfill_eligible flipped True 2026-07-30. This source is
     # published monthly (~35-day lag per get_unlicensed_generation()'s own
     # docstring), and the daily pipeline's single-day T-35 rolling window
@@ -182,6 +183,30 @@ EPIAS_SOURCES: dict[str, tuple[str, str, bool, bool, bool]] = {
     # ailesi karakteri — 14:00 TRT öncesi günün KGÜP'ü henüz kesinleşmemiş olabilir.
     "kgup_bulk_by_org":   ("get_kgup_bulk_by_organization",   "bronze/kgup_bulk_by_org",   True,  False, True),
 }
+
+# SMF-first split (2026-12-20): only these sources feed the SMF forecaster's feature
+# marts (mart_smf_lag_features / mart_smf_forward_features / mart_supply_shock_index /
+# mart_ptf_realized), so only they run in the hourly DAG. Every other daily_eligible
+# source (plus weather and fx_rates) runs once a day in epias_daily_pipeline.
+SMF_HOURLY_SOURCES: frozenset = frozenset({
+    "smf", "system_direction", "pricing", "interim_mcp", "load_estimation",
+    "res_forecast", "aic", "outages", "order_up", "order_down", "imbalance",
+})
+
+# dbt selection for the hourly run: the SMF marts and everything upstream of them.
+# The daily DAG runs a full `dbt build`.
+SMF_DBT_SELECT: list[str] = [
+    "+mart_smf_realized", "+mart_smf_lag_features", "+mart_smf_forward_features",
+    "+mart_ptf_realized", "+mart_supply_shock_index",
+]
+# Models in that lineage fed ONLY by daily sources — no new data hourly, so the
+# hourly run skips them; the daily full build refreshes them. Recompute if
+# SMF_HOURLY_SOURCES or the SMF marts' inputs change.
+SMF_DBT_EXCLUDE_DAILY_ONLY: list[str] = [
+    "stg_dam_clearing", "stg_fx_rates", "stg_generation", "stg_idm_transactions",
+    "stg_idm_transactions_recent", "mart_gip_company_activity", "stg_load_vs_actual",
+    "stg_weather",
+]
 
 # Models excluded from dbt runs while their Silver backfill is incomplete.
 # Remove a model from this list once its backfill is complete and dbt builds cleanly.
