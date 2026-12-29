@@ -486,7 +486,6 @@ _DEFAULT_REG_PARAMS = {
     "reg_lambda":       2.0,
     "random_state":     42,
     "objective":        "reg:squarederror",
-    "early_stopping_rounds": 50,
 }
 
 
@@ -551,19 +550,17 @@ def train_price_regressor(df: pd.DataFrame, oof_proba: pd.DataFrame) -> tuple:
     if _OPTUNA_AVAILABLE:
         logger.info(f"Running Optuna ({OPTUNA_N_TRIALS} trials) for price regressor...")
         best_params = _optimise_regressor_hyperparams(X_train, y_train, sample_weight)
-        best_params.pop("early_stopping_rounds", None)
         best_params.pop("random_state", None)
     else:
         logger.warning("Optuna not installed — using default regressor hyperparameters.")
-        best_params = {k: v for k, v in _DEFAULT_REG_PARAMS.items()
-                       if k not in ("early_stopping_rounds", "random_state")}
+        best_params = {k: v for k, v in _DEFAULT_REG_PARAMS.items() if k != "random_state"}
 
-    model = xgb.XGBRegressor(**best_params, early_stopping_rounds=50, random_state=42)
+    # No early stopping on the test month: it would pick the tree count that suits
+    # the very data the model is scored on. Optuna tunes n_estimators on earlier data.
+    model = xgb.XGBRegressor(**best_params, random_state=42)
     model.fit(
         X_train, y_train,
         sample_weight=sample_weight,
-        eval_set=[(X_test, y_test)],
-        verbose=100,
     )
 
     preds = pd.Series(model.predict(X_test), index=y_test.index)

@@ -13,6 +13,7 @@ smf_trainer.py's out-of-fold probability discipline (avoids Stage 1 leaking its
 own training labels into Stage 2).
 """
 
+import holidays
 import numpy as np
 import pandas as pd
 
@@ -25,11 +26,7 @@ import pandas as pd
 ORDINAL_RANK = {"ENERGY_DEFICIT": 0, "IN_BALANCE": 1, "ENERGY_SURPLUS": 2}
 _ORDINAL_ORDER = ["ENERGY_DEFICIT", "IN_BALANCE", "ENERGY_SURPLUS"]
 
-try:
-    import holidays as _holidays_lib
-    _TR_HOLIDAYS = _holidays_lib.Turkey(years=range(2020, 2031))
-except ImportError:  # graceful degradation if package absent
-    _TR_HOLIDAYS = {}
+_TR_HOLIDAYS = holidays.Turkey(years=range(2020, 2031))
 
 _DIRECTION_VALUES = ["ENERGY_DEFICIT", "ENERGY_SURPLUS", "IN_BALANCE"]
 
