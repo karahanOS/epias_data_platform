@@ -164,6 +164,7 @@ EPIAS_SOURCES: dict[str, tuple[str, str, bool, bool, bool]] = {
 SMF_HOURLY_SOURCES: frozenset = frozenset({
     "smf", "system_direction", "pricing", "interim_mcp", "load_estimation",
     "res_forecast", "aic", "outages", "order_up", "order_down", "imbalance",
+    "idm_transactions", "consumption",
 })
 
 # dbt selection for the hourly run: the SMF marts and everything upstream of them.
@@ -176,9 +177,7 @@ SMF_DBT_SELECT: list[str] = [
 # hourly run skips them; the daily full build refreshes them. Recompute if
 # SMF_HOURLY_SOURCES or the SMF marts' inputs change.
 SMF_DBT_EXCLUDE_DAILY_ONLY: list[str] = [
-    "stg_dam_clearing", "stg_fx_rates", "stg_generation", "stg_idm_transactions",
-    "mart_gip_hourly_reference", "stg_load_vs_actual",
-    "stg_weather",
+    "stg_dam_clearing", "stg_fx_rates", "stg_generation", "stg_weather",
 ]
 
 # Models excluded from dbt runs while their Silver backfill is incomplete.
@@ -222,6 +221,9 @@ DBT_EXCLUDE_PENDING_BACKFILL: list[str] = [
 # and daily DAGs must not swap a Silver partition while the other's dbt reads it.
 # Create once: `airflow pools set lake 1 "lake + epias.duckdb writers"`.
 LAKE_POOL = "lake"
+
+# The hourly dbt build updates this; smf_hourly_inference starts on it.
+SMF_FEATURES_URI = "lake://smf_features"
 
 
 def make_silver_task(task_id: str, sources: list, ds: str, backfill: bool = False):

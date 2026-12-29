@@ -3,7 +3,7 @@
 -- Capacity lost to outages per delivery hour (Turkey time), weighted by the share
 -- of the hour the outage covered.
 -- known_outage_mw is the forecast input: only outages already under way 5 hours
--- before the hour, the same information cut-off as smf_try_lag_5h. Training and
+-- before the hour, so it is known at the T-2h decision time. Training and
 -- forecasting both read this column, so it cannot mean different things in each.
 -- shortcut: caseEndDate is the latest revision, not the end time known back then; EPİAŞ does not publish the revision history.
 WITH active_hours AS (

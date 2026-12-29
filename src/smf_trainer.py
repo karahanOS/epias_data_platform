@@ -3,9 +3,9 @@ smf_trainer.py — 2-Stage XGBoost SMF Training Job (direction classifier + pric
 ============================================================================================
 Cadence : Weekly via Airflow — task_id: train_smf_model
 Purpose : Full retraining on all historical data. Saves model artifact to LAKE_ROOT/models.
-Runtime : 10-30 minutes (Optuna adds time on top of base training, x2 for two stages).
+Runtime : 30-45 minutes on the laptop, almost all of it the Optuna search for Stage 1.
 
-Mirrors ptf_trainer.py's structure closely (Optuna + TimeSeriesSplit CV, recency
+Mirrors ptf_trainer.py's structure closely (Optuna for Stage 1, TimeSeriesSplit CV, recency
 weighting, MASE-vs-naive benchmark). The addition here is the 2-stage design:
 Stage 1 (CatBoostClassifier) predicts system_direction; Stage 2 (XGBRegressor)
 predicts smf_try using Stage 1's class probabilities as extra input features.
@@ -47,7 +47,7 @@ except ImportError:
 from config import MODEL_DIR, db
 from smf_features import (
     build_smf_features, DIRECTION_FEATURE_COLS, PRICE_FEATURE_COLS, DIRECTION_CLASSES,
-    BlendedDirectionClassifier, OrdinalDirectionClassifier, ordinal_cumulative_to_class_proba,
+    smf_from_gap, BlendedDirectionClassifier, OrdinalDirectionClassifier, ordinal_cumulative_to_class_proba,
     ORDINAL_RANK,
 )
 
@@ -135,7 +135,7 @@ def engineer_features(df: pd.DataFrame) -> pd.DataFrame:
 
     # Drop rows where target or core lag features are NaN (warm-up window), and
     # where the direction label itself is missing (can't train Stage 1 without it).
-    required = [c for c in ["smf_try", "smf_try_lag_24h", "smf_try_lag_168h", "system_direction"]
+    required = [c for c in ["smf_try", "ptf_try", "smf_try_lag_24h", "smf_try_lag_168h", "system_direction"]
                 if c in df.columns]
     before = len(df)
     df.dropna(subset=required, inplace=True)
@@ -474,7 +474,7 @@ def train_direction_classifier(df: pd.DataFrame) -> tuple:
 
 # ── STAGE 2: PRICE REGRESSOR ───────────────────────────────────────────────────
 
-_DEFAULT_REG_PARAMS = {
+_REG_PARAMS = {
     "n_estimators":     800,
     "learning_rate":    0.03,
     "max_depth":        6,
@@ -485,44 +485,8 @@ _DEFAULT_REG_PARAMS = {
     "reg_alpha":        0.1,
     "reg_lambda":       2.0,
     "random_state":     42,
-    "objective":        "reg:squarederror",
+    "objective":        "reg:absoluteerror",
 }
-
-
-def _optimise_regressor_hyperparams(X_train: pd.DataFrame, y_train: pd.Series,
-                                     sample_weight: pd.Series,
-                                     n_trials: int = OPTUNA_N_TRIALS) -> dict:
-    """Identical structure to ptf_trainer.py's _optimise_hyperparams()."""
-    tscv = TimeSeriesSplit(n_splits=3)
-    X_f = _to_float(X_train)
-
-    def objective(trial):
-        params = {
-            "n_estimators":      trial.suggest_int("n_estimators", 200, 1200),
-            "max_depth":         trial.suggest_int("max_depth", 3, 10),
-            "learning_rate":     trial.suggest_float("learning_rate", 0.005, 0.2, log=True),
-            "subsample":         trial.suggest_float("subsample", 0.5, 1.0),
-            "colsample_bytree":  trial.suggest_float("colsample_bytree", 0.4, 1.0),
-            "min_child_weight":  trial.suggest_int("min_child_weight", 1, 10),
-            "gamma":             trial.suggest_float("gamma", 0.0, 1.0),
-            "reg_alpha":         trial.suggest_float("reg_alpha", 0.0, 1.0),
-            "reg_lambda":        trial.suggest_float("reg_lambda", 0.5, 5.0),
-            "random_state":      42,
-            "objective":         "reg:squarederror",
-        }
-        scores = []
-        for tr_idx, val_idx in tscv.split(X_f):
-            m = xgb.XGBRegressor(**params)
-            m.fit(X_f.iloc[tr_idx], y_train.iloc[tr_idx],
-                  sample_weight=sample_weight.iloc[tr_idx], verbose=False)
-            preds = m.predict(X_f.iloc[val_idx])
-            scores.append(mean_absolute_error(y_train.iloc[val_idx], preds))
-        return float(np.mean(scores))
-
-    study = optuna.create_study(direction="minimize", sampler=optuna.samplers.TPESampler(seed=OPTUNA_SEED))
-    study.optimize(objective, n_trials=n_trials, show_progress_bar=False)
-    logger.info(f"Optuna best MAE (CV, price): {study.best_value:.2f} TL | params: {study.best_params}")
-    return study.best_params
 
 
 def train_price_regressor(df: pd.DataFrame, oof_proba: pd.DataFrame) -> tuple:
@@ -538,7 +502,7 @@ def train_price_regressor(df: pd.DataFrame, oof_proba: pd.DataFrame) -> tuple:
 
     split_date = covered.index.max() - pd.Timedelta(days=30)
     X_train = _to_float(covered.loc[covered.index <  split_date, features])
-    y_train = covered.loc[covered.index <  split_date, target]
+    y_train = (covered[target] - covered["ptf_try"])[covered.index < split_date]  # see smf_from_gap
     X_test  = _to_float(covered.loc[covered.index >= split_date, features])
     y_test  = covered.loc[covered.index >= split_date, target]
 
@@ -547,23 +511,15 @@ def train_price_regressor(df: pd.DataFrame, oof_proba: pd.DataFrame) -> tuple:
     logger.info(f"Price — Train: {len(X_train):,} rows | Test (last 30d): {len(X_test):,} rows | "
                 f"Features: {len(features)}")
 
-    if _OPTUNA_AVAILABLE:
-        logger.info(f"Running Optuna ({OPTUNA_N_TRIALS} trials) for price regressor...")
-        best_params = _optimise_regressor_hyperparams(X_train, y_train, sample_weight)
-        best_params.pop("random_state", None)
-    else:
-        logger.warning("Optuna not installed — using default regressor hyperparameters.")
-        best_params = {k: v for k, v in _DEFAULT_REG_PARAMS.items() if k != "random_state"}
-
     # No early stopping on the test month: it would pick the tree count that suits
-    # the very data the model is scored on. Optuna tunes n_estimators on earlier data.
-    model = xgb.XGBRegressor(**best_params, random_state=42)
+    # the very data the model is scored on.
+    model = xgb.XGBRegressor(**_REG_PARAMS)
     model.fit(
         X_train, y_train,
         sample_weight=sample_weight,
     )
 
-    preds = pd.Series(model.predict(X_test), index=y_test.index)
+    preds = pd.Series(smf_from_gap(model.predict(X_test), X_test["ptf_try"]), index=y_test.index)
     mae   = mean_absolute_error(y_test, preds)
     err   = y_test - preds
     bias  = -err.mean()
@@ -632,6 +588,7 @@ def run():
         "direction_classes":  DIRECTION_CLASSES,
         "direction_features": direction_features,
         "price_features":     price_features,
+        "price_target":       "smf_minus_ptf",
     }
     _atomic_write(MODEL_PATH, lambda p: joblib.dump(artifact, p))
     _atomic_write(DIRECTION_IMPORTANCE_PATH, lambda p: direction_imp.to_csv(p, index=False))

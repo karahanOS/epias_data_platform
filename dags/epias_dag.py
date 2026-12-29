@@ -15,7 +15,7 @@ import sys
 from datetime import datetime, timedelta
 from typing import Dict, Tuple
 
-from airflow import DAG
+from airflow import DAG, Dataset
 from airflow.operators.python import PythonOperator
 from airflow.operators.bash import BashOperator
 from epias_sources import (
@@ -25,6 +25,7 @@ from epias_sources import (
     SMF_DBT_SELECT,
     SMF_DBT_EXCLUDE_DAILY_ONLY,
     LAKE_POOL,
+    SMF_FEATURES_URI,
     make_silver_task,
 )
 
@@ -34,7 +35,7 @@ try:
     from epias_client import EPIASClient
     from weather_client import WeatherClient
     from fx_client import FXClient
-    from silver_lookback_fix import LOOKBACK_SOURCES, fix_partition
+    from silver_lookback_fix import fix_day
     from config import write_bronze
 except ImportError as exc:
     logging.error(f"Modül yükleme hatası: {exc}")
@@ -124,6 +125,10 @@ DATA_DELAYS: Dict[str, int] = {
 LOOKAHEAD_DAYS: Dict[str, int] = {
     "get_res_generation_and_forecast": 1,
     "get_aic":                         1,
+    # Runs between 21:00 and 24:00 UTC are already the next day in Turkey; without
+    # this the SMF forecast for 02:00-07:00 would miss that day's first hours.
+    "get_idm_transaction_history":     1,
+    "get_realtime_consumption":        1,
 }
 
 NO_DATE_METHODS: frozenset = frozenset({
@@ -225,8 +230,7 @@ def smf_lookback_silver_fix_callable(**context) -> None:
     yesterday = (datetime.strptime(ds, "%Y-%m-%d") - timedelta(days=1)).strftime("%Y-%m-%d")
     client = EPIASClient()
 
-    counts = {src: fix_partition(client, src, yesterday) for src in LOOKBACK_SOURCES}
-    logger.info(f"Silver lookback fix ({yesterday}): {counts}")
+    logger.info(f"Silver lookback fix ({yesterday}): {fix_day(client, yesterday)}")
 
 
 def save_bronze_callable(task_id: str, bucket_path: str, allow_empty: bool = False, **context) -> None:
@@ -380,6 +384,9 @@ for _dag_id, _schedule, _wanted, _is_daily in _PIPELINES:
                                       + ([] if _is_daily else SMF_DBT_EXCLUDE_DAILY_ONLY))
         ),
         pool=LAKE_POOL,
+        # Build on what is there when a fetch failed (that task still emails): no build means no forecast.
+        trigger_rule="all_done",
+        outlets=[] if _is_daily else [Dataset(SMF_FEATURES_URI)],
     )
 
     # Zinciri Bağlama

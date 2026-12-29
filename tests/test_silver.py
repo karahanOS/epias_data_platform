@@ -59,3 +59,18 @@ def test_lookback_fills_late_hours_but_never_shrinks_bronze(lake):
     assert silver_lookback_fix.fix_partition(FakeClient(smf_rows(5)), "smf", "2026-01-01") == 0  # API hiccup
     assert len(pd.read_parquet(lake / "bronze/smf/2026-01-01.parquet")) == 24
     assert len(read_silver(lake, "smf")) == 24
+
+
+def test_lookback_tries_every_source_before_failing(monkeypatch):
+    tried = []
+
+    def fake(client, source, date_str):
+        tried.append(source)
+        if source == "smf":
+            raise ConnectionError("API down")
+        return 1
+
+    monkeypatch.setattr(silver_lookback_fix, "fix_partition", fake)
+    with pytest.raises(RuntimeError, match="smf"):
+        silver_lookback_fix.fix_day(None, "2026-01-01")
+    assert tried == list(silver_lookback_fix.LOOKBACK_SOURCES)

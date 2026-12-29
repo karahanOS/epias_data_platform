@@ -31,6 +31,12 @@ _TR_HOLIDAYS = holidays.Turkey(years=range(2020, 2031))
 _DIRECTION_VALUES = ["ENERGY_DEFICIT", "ENERGY_SURPLUS", "IN_BALANCE"]
 
 
+def smf_from_gap(gap, ptf):
+    """The price model predicts SMF - PTF, because PTF is known a day ahead and
+    fixes the level. SMF cannot go below the 0 TL floor."""
+    return np.maximum(np.asarray(gap) + np.asarray(ptf), 0)
+
+
 def build_smf_features(df: pd.DataFrame) -> pd.DataFrame:
     """
     Shared SMF feature engineering for training and inference.
@@ -40,9 +46,9 @@ def build_smf_features(df: pd.DataFrame) -> pd.DataFrame:
     function falls back gracefully when source columns are absent.
 
     Additional columns used when present (all come from mart_smf_lag_features):
-        smf_try_lag_5h, smf_try_lag_24h, smf_try_lag_168h
+        smf_try_lag_8h, smf_try_lag_24h, smf_try_lag_168h
         smf_rolling_avg_24h, smf_rolling_max_24h, smf_rolling_min_24h, smf_rolling_avg_168h
-        system_direction, system_direction_lag_5h
+        system_direction, system_direction_lag_8h
         ptf_try
         forecasted_load_mwh, forecasted_res_mwh, forecasted_residual_load_mwh
         capacity_utilization_ratio
@@ -70,49 +76,33 @@ def build_smf_features(df: pd.DataFrame) -> pd.DataFrame:
     # If pre-computed lag columns already exist (from mart_smf_lag_features) use
     # them as-is. Otherwise compute from the series — useful during inference
     # when the caller builds a small window from recent history.
-    if "smf_try_lag_5h" not in df.columns:
-        df["smf_try_lag_5h"]   = df["smf_try"].shift(5)
+    if "smf_try_lag_8h" not in df.columns:
+        df["smf_try_lag_8h"]   = df["smf_try"].shift(8)
     if "smf_try_lag_24h" not in df.columns:
         df["smf_try_lag_24h"]  = df["smf_try"].shift(24)
     if "smf_try_lag_168h" not in df.columns:
         df["smf_try_lag_168h"] = df["smf_try"].shift(168)
 
     if "smf_rolling_avg_24h" not in df.columns:
-        df["smf_rolling_avg_24h"]  = df["smf_try"].shift(5).rolling(24).mean()
+        df["smf_rolling_avg_24h"]  = df["smf_try"].shift(8).rolling(24).mean()
     if "smf_rolling_max_24h" not in df.columns:
-        df["smf_rolling_max_24h"]  = df["smf_try"].shift(5).rolling(24).max()
+        df["smf_rolling_max_24h"]  = df["smf_try"].shift(8).rolling(24).max()
     if "smf_rolling_min_24h" not in df.columns:
-        df["smf_rolling_min_24h"]  = df["smf_try"].shift(5).rolling(24).min()
+        df["smf_rolling_min_24h"]  = df["smf_try"].shift(8).rolling(24).min()
     if "smf_rolling_avg_168h" not in df.columns:
-        df["smf_rolling_avg_168h"] = df["smf_try"].shift(5).rolling(168).mean()
+        df["smf_rolling_avg_168h"] = df["smf_try"].shift(8).rolling(168).mean()
 
     # ── System direction (persistence input feature — NOT the target) ────────
-    # One-hot encode system_direction_lag_5h into fixed-name flag columns so
+    # One-hot encode system_direction_lag_8h into fixed-name flag columns so
     # XGBoost gets numeric input regardless of which classes happen to appear
     # in a given training/inference window.
-    if "system_direction_lag_5h" not in df.columns:
-        df["system_direction_lag_5h"] = (
-            df["system_direction"].shift(5) if "system_direction" in df.columns else None
+    if "system_direction_lag_8h" not in df.columns:
+        df["system_direction_lag_8h"] = (
+            df["system_direction"].shift(8) if "system_direction" in df.columns else None
         )
     for val in _DIRECTION_VALUES:
-        col = f"direction_lag5h_{val.lower()}"
-        df[col] = (df["system_direction_lag_5h"] == val).astype(int)
-
-    # Regime persistence length (2026-08-25) — how many consecutive hours,
-    # ending at T-5 (same safety boundary as system_direction_lag_5h itself),
-    # the system had already been in that direction. Gaps-and-islands via
-    # cumcount(), same technique as the SQL version in
-    # mart_smf_lag_features.sql/mart_smf_forward_features.sql — kept here only
-    # as a fallback for ad-hoc windows that don't already carry the
-    # precomputed mart column.
-    if "direction_persistence_lag5h" not in df.columns:
-        if "system_direction" in df.columns:
-            _dir = df["system_direction"]
-            _streak_id = (_dir != _dir.shift()).cumsum()
-            _persistence = _dir.groupby(_streak_id).cumcount() + 1
-            df["direction_persistence_lag5h"] = _persistence.shift(5)
-        else:
-            df["direction_persistence_lag5h"] = None
+        col = f"direction_lag8h_{val.lower()}"
+        df[col] = (df["system_direction_lag_8h"] == val).astype(int)
 
     return df
 
@@ -128,10 +118,10 @@ DIRECTION_FEATURE_COLS = [
     "is_weekend",
     "is_holiday",
 
-    # SMF lags / rolling — smf_try_lag_5h is the genuinely-fresh signal
+    # SMF lags / rolling — smf_try_lag_8h is the genuinely-fresh signal
     # unlocked by the 2026-08-15 same-day ingestion fix (see
     # mart_smf_lag_features.sql); lag_24h/168h are the always-safe fallback.
-    "smf_try_lag_5h",
+    "smf_try_lag_8h",
     "smf_try_lag_24h",
     "smf_try_lag_168h",
     "smf_rolling_avg_24h",
@@ -139,19 +129,19 @@ DIRECTION_FEATURE_COLS = [
     "smf_rolling_min_24h",
     "smf_rolling_avg_168h",
 
-    # System direction persistence (5h-lag, one-hot)
-    "direction_lag5h_energy_deficit",
-    "direction_lag5h_energy_surplus",
-    "direction_lag5h_in_balance",
+    # System direction persistence (8h-lag, one-hot)
+    "direction_lag8h_energy_deficit",
+    "direction_lag8h_energy_surplus",
+    "direction_lag8h_in_balance",
 
-    # direction_persistence_lag5h (2026-08-25) — how many consecutive hours the
-    # direction_lag5h_* state above had already held. Added after a sustained
+    # direction_persistence_lag8h (2026-08-25) — how many consecutive hours the
+    # direction_lag8h_* state above had already held. Added after a sustained
     # ~16h+ deficit streak got badly under-predicted, then seeded-ablation-
     # tested: helps the PRICE regressor (MAE/sMAPE/bias/MASE all improved) but
     # actively HURTS the direction classifier specifically on long sustained
     # streaks (17h+ bucket: 80.5%->73.2% accuracy — worse on the exact case it
-    # was meant to fix). Deliberately NOT in this list — see PRICE_FEATURE_COLS
-    # below, which adds it directly for Stage 2 only. See
+    # was meant to fix). Also worse as a price-only input (see
+    # PRICE_FEATURE_COLS below), so it is no longer computed. See
     # memory/smf_model_quality.md for the full ablation.
 
     # PTF for the target hour — safe, known a day ahead of SMF settlement.
@@ -182,13 +172,22 @@ DIRECTION_FEATURE_COLS = [
 
     # Capacity lost to outages already under way 5h before the hour
     "known_outage_mw",
+
+    # What the market shows 2 hours before delivery (mart_smf_market_signals):
+    # intraday price against PTF, the last settled SMF-PTF gap, and how far
+    # consumption is running from the load forecast.
+    "gip_ptf_gap",
+    "smf_ptf_gap_last",
+    "smf_ptf_gap_24h",
+    "load_surprise_last",
+    "load_surprise_24h",
 ]
 
 # Stage 2 (price regressor) inputs = Stage 1 inputs + Stage 1's predicted class
 # probabilities (appended by the trainer/inference layer at runtime — these
 # columns don't come from the Gold mart).
 #
-# 2026-08-25: direction_persistence_lag5h was deployed here price-only after
+# 2026-08-25: direction_persistence_lag8h was deployed here price-only after
 # the direction-classifier ablation showed it hurt Stage 1 on sustained
 # streaks. That "price-only" config was never actually validated in isolation
 # though — the ablation script that produced the promising price numbers

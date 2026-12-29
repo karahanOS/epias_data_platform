@@ -7,6 +7,7 @@ WHERE
   datetime > CURRENT_TIMESTAMP
   AND (
     ptf_try IS NULL OR smf_try_lag_24h IS NULL OR smf_try_lag_168h IS NULL
-    OR arb_score_lag24 IS NULL OR net_dgp_lag24 IS NULL OR smf_try_lag_5h IS NULL
+    OR arb_score_lag24 IS NULL OR net_dgp_lag24 IS NULL OR smf_try_lag_8h IS NULL
+    OR smf_ptf_gap_last IS NULL OR load_surprise_last IS NULL
     OR forecasted_load_mwh IS NULL OR capacity_utilization_ratio IS NULL
   )

@@ -213,7 +213,7 @@ class EPIASClient:
         clock-skew/gecikme kaynaklı reddi önlemek için.
         """
         now_tr = datetime.utcnow() + timedelta(hours=3)
-        if end_date == now_tr.strftime("%Y-%m-%d"):
+        if end_date >= now_tr.strftime("%Y-%m-%d"):
             safe_now = now_tr - timedelta(hours=1)
             return safe_now.strftime("%Y-%m-%dT%H:00:00+03:00")
         return EPIASClient._to_iso(end_date, end_of_day=True)

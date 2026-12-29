@@ -1,11 +1,10 @@
 """
 smf_inference_dag.py — Hourly SMF Inference DAG
 ==================================================
-Runs every hour. Loads pre-trained direction+price models from LAKE_ROOT/models, predicts
+Runs after every hourly dbt build. Loads pre-trained direction+price models from LAKE_ROOT/models, predicts
 SMF (and system direction) for every newly-settled and genuinely-future hour,
 writes results to DuckDB (gold_smf_predictions / gold_smf_forward_predictions).
-Completely independent from the main medallion pipeline DAG — mirrors
-ptf_inference_dag.py exactly.
+No build, no forecast: a failed build sends its own email.
 
 2026-08-21: added run_smf_trading_signal (ADR-08's smf_trading_signal.py),
 chained after run_smf_inference. Found completely un-scheduled — a
@@ -21,10 +20,10 @@ rather than on some coarser, easier-to-forget-about schedule.
 import logging
 import sys
 from datetime import datetime, timedelta
-from airflow import DAG
+from airflow import DAG, Dataset
 from airflow.operators.bash import BashOperator
 from airflow.operators.python import PythonOperator
-from epias_sources import LAKE_POOL
+from epias_sources import LAKE_POOL, SMF_FEATURES_URI
 
 sys.path.insert(0, "/opt/airflow/src")
 
@@ -96,7 +95,8 @@ with DAG(
     dag_id="smf_hourly_inference",
     default_args=default_args,
     start_date=datetime(2026, 1, 1),
-    schedule_interval="0 * * * *",   # Every hour on the hour
+    # Right after the hourly dbt build. On a clock schedule it ran before the build, on hour-old data.
+    schedule=[Dataset(SMF_FEATURES_URI)],
     catchup=False,
     max_active_runs=1,
     dagrun_timeout=timedelta(hours=1),

@@ -1252,12 +1252,12 @@ elif page == "🔋 SMF Tahmin & ML":
     <div class='page-header'>
         <span class='badge'>ML</span>
         <h1>SMF Tahmin Modeli — Yön + Fiyat (2 Aşamalı)</h1>
-        <p>CatBoost (yön) + XGBoost (fiyat) backtesting, 5h/24h/168h lag korelasyonları ve feature importance</p>
+        <p>CatBoost (yön) + XGBoost (fiyat) backtesting, 8h/24h/168h lag korelasyonları ve feature importance</p>
     </div>""", unsafe_allow_html=True)
 
     df_lag = query(f"""
         SELECT date, hour, smf_try, system_direction,
-               smf_try_lag_5h, smf_try_lag_24h, smf_try_lag_168h, smf_rolling_avg_24h,
+               smf_try_lag_8h, smf_try_lag_24h, smf_try_lag_168h, smf_rolling_avg_24h,
                EXTRACT(YEAR FROM date) AS year
         FROM {tbl('mart_smf_lag_features')}
         WHERE EXTRACT(YEAR FROM date) = {sel_year}{_month_filter}
@@ -1282,7 +1282,7 @@ elif page == "🔋 SMF Tahmin & ML":
     # "Locked" (frozen) is decided purely by whether a row exists in
     # gold_smf_forward_snapshot — that table is written once per (date,
     # hour), the first time smf_inference.py's run_forward_forecast() sees
-    # that hour at <=FORWARD_SNAPSHOT_LEAD_HOURS (1h) wall-clock lead time
+    # that hour at <=FORWARD_SNAPSHOT_LEAD_HOURS (2h) wall-clock lead time
     # from now (see write_fixed_horizon_snapshot() in smf_inference.py), and
     # never overwritten since. Falls back to the live, continuously-refreshed
     # gold_smf_forward_predictions only when no snapshot has landed yet for
@@ -1294,8 +1294,8 @@ elif page == "🔋 SMF Tahmin & ML":
     # after confirming the S-anchor was wrong in principle (real trading
     # happens continuously, it doesn't wait for SMF to publish). See
     # smf_inference.py's FORWARD_SNAPSHOT_LEAD_HOURS comment for the full
-    # story. Net effect: exactly the next hour freezes, 2+ hours out stays
-    # live.
+    # story. 2026-12-30: 2h, before GİP closes. Net effect: the next two hours
+    # are frozen, later hours stay live.
     df_window = query(f"""
         WITH spine AS (
             -- date_trunc('hour', ...) first -- CURRENT_TIMESTAMP carries
@@ -1395,7 +1395,7 @@ elif page == "🔋 SMF Tahmin & ML":
 
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Ort SMF", f"{dfy['smf_try'].mean():,.2f} TL")
-    c2.metric("T-5h Korel.", f"{dfy['smf_try'].corr(dfy['smf_try_lag_5h']):.3f}",
+    c2.metric("T-8h Korel.", f"{dfy['smf_try'].corr(dfy['smf_try_lag_8h']):.3f}",
               help="2026-08-15 aynı-gün SMF düzeltmesiyle mümkün olan taze sinyal — bkz. epias_client.py _safe_end_iso")
     c3.metric("T-24h Korel.", f"{dfy['smf_try'].corr(dfy['smf_try_lag_24h']):.3f}")
     c4.metric("T-168h Korel.", f"{dfy['smf_try'].corr(dfy['smf_try_lag_168h']):.3f}")
@@ -1405,12 +1405,12 @@ elif page == "🔋 SMF Tahmin & ML":
     col_5h, col_24h, col_168h = st.columns(3)
 
     with col_5h:
-        fig = px.scatter(dfy.dropna(subset=["smf_try_lag_5h"]).sample(
-                min(3000, dfy["smf_try_lag_5h"].notna().sum()), random_state=42),
-            x="smf_try_lag_5h", y="smf_try", opacity=0.4, trendline="ols",
+        fig = px.scatter(dfy.dropna(subset=["smf_try_lag_8h"]).sample(
+                min(3000, dfy["smf_try_lag_8h"].notna().sum()), random_state=42),
+            x="smf_try_lag_8h", y="smf_try", opacity=0.4, trendline="ols",
             color_discrete_sequence=["#22d3ee"],
-            title="SMF(t) vs SMF(t-5h) — Taze Sinyal",
-            labels={"smf_try_lag_5h": "SMF t-5h (TL/MWh)", "smf_try": "SMF t (TL/MWh)"})
+            title="SMF(t) vs SMF(t-8h) — Taze Sinyal",
+            labels={"smf_try_lag_8h": "SMF t-8h (TL/MWh)", "smf_try": "SMF t (TL/MWh)"})
         dark(fig)
         st.plotly_chart(fig, use_container_width=True, key="smf_ml_lag5")
 

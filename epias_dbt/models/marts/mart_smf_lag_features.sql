@@ -13,17 +13,17 @@
 -- (ENERGY_DEFICIT / ENERGY_SURPLUS / IN_BALANCE), from stg_system_direction.
 -- - smf_try lag/rolling features, mirroring mart_ptf_lag_features.sql's exact
 -- LAG-window technique for ptf_try.
--- - system_direction_lag_5h: persistence input feature (NOT the target).
+-- - system_direction_lag_8h: persistence input feature (NOT the target).
 -- Lag design (2026-08-15 investigation — see plans/federated-rolling-dragon.md):
 -- - smf_try_lag_24h/168h: same "leakage-free" discipline mart_ptf_lag_features
 -- already uses for smf_try — always resolvable, EPİAŞ SMF is fully settled
 -- by then regardless of ingestion timing.
--- - smf_try_lag_5h / system_direction_lag_5h: NEW — genuinely fresh, same-day
+-- - smf_try_lag_8h / system_direction_lag_8h: NEW — genuinely fresh, same-day
 -- signals. Confirmed live (2026-08-15) that EPIAS publishes SMF at the
 -- official S+5 lag (Kurul Kararı 10711, row 53) and that the pipeline's
 -- get_smf() can now reach it (see epias_client.py's _safe_end_iso fix) —
--- these are 5-hour LAG() windows, not day-shifted joins, since a single
--- row-ordered LAG(x, 5) already crosses midnight correctly as long as the
+-- these are 8-hour LAG() windows (S+5, seen from 2h before delivery), not day-shifted joins, since a single
+-- row-ordered LAG(x, 8) already crosses midnight correctly as long as the
 -- underlying hourly series has no gaps (same assumption mart_ptf_lag_features
 -- already relies on for its own 24h/168h lags).
 -- ─────────────────────────────────────────────────────────────────────────────
@@ -34,30 +34,13 @@ WITH base AS (
   -- below already restricts what actually gets written).
   SELECT
     ml.*,
-    sd.system_direction
+    sd.system_direction,
+    ms.* EXCLUDE (date, hour)
   FROM {{ ref('mart_ml_features') }} AS ml
+  LEFT JOIN {{ ref('mart_smf_market_signals') }} AS ms
+    ON ml.date = ms.date AND ml.hour = ms.hour
   LEFT JOIN {{ ref('stg_system_direction') }} AS sd
     ON ml.date = sd.date AND ml.hour = sd.hour
--- Regime persistence length (2026-08-25 — added after a sustained ~16h+
--- deficit streak got badly under-predicted, see memory/smf_model_quality.md):
--- classic "gaps and islands" run-length, causal by construction (each row's
--- value only depends on rows at or before it in the (date,hour) ordering,
--- never on whether the streak keeps going afterward) — grp is constant across
--- a maximal run of identical system_direction values, then ROW_NUMBER()
--- within grp counts 1,2,3,... for how many consecutive hours (including this
--- one) the system has already been in that direction.
-), direction_streaks AS (
-  SELECT
-    date,
-    hour,
-    ROW_NUMBER() OVER (ORDER BY date NULLS FIRST, hour NULLS FIRST) - ROW_NUMBER() OVER (PARTITION BY system_direction ORDER BY date NULLS FIRST, hour NULLS FIRST) AS grp
-  FROM base
-), direction_persistence AS (
-  SELECT
-    date,
-    hour,
-    ROW_NUMBER() OVER (PARTITION BY grp ORDER BY date NULLS FIRST, hour NULLS FIRST) AS direction_persistence_hours
-  FROM direction_streaks
 ), with_lags AS (
   SELECT
     base.*,
@@ -66,35 +49,29 @@ WITH base AS (
     -- LAG(smf_try, N) tekniğinin birebir aynısı.
     LAG(base.smf_try, 24) OVER (ORDER BY base.date NULLS FIRST, base.hour NULLS FIRST) AS smf_try_lag_24h,
     LAG(base.smf_try, 168) OVER (ORDER BY base.date NULLS FIRST, base.hour NULLS FIRST) AS smf_try_lag_168h,
-    -- Windows end at T-5: SMF is published ~5 hours late, so T-1..T-4 is never
-    -- available when a forecast is made.
+    -- Windows end at T-8: the forecast is made 2 hours before delivery, when the
+    -- newest published SMF is hour T-8 (see mart_smf_market_signals.sql).
     AVG(base.smf_try) OVER (
       ORDER BY base.date NULLS FIRST, base.hour NULLS FIRST
-      ROWS BETWEEN 28 PRECEDING AND 5 PRECEDING
+      ROWS BETWEEN 31 PRECEDING AND 8 PRECEDING
     ) AS smf_rolling_avg_24h,
     MAX(base.smf_try) OVER (
       ORDER BY base.date NULLS FIRST, base.hour NULLS FIRST
-      ROWS BETWEEN 28 PRECEDING AND 5 PRECEDING
+      ROWS BETWEEN 31 PRECEDING AND 8 PRECEDING
     ) AS smf_rolling_max_24h,
     MIN(base.smf_try) OVER (
       ORDER BY base.date NULLS FIRST, base.hour NULLS FIRST
-      ROWS BETWEEN 28 PRECEDING AND 5 PRECEDING
+      ROWS BETWEEN 31 PRECEDING AND 8 PRECEDING
     ) AS smf_rolling_min_24h,
     AVG(base.smf_try) OVER (
       ORDER BY base.date NULLS FIRST, base.hour NULLS FIRST
-      ROWS BETWEEN 172 PRECEDING AND 5 PRECEDING
+      ROWS BETWEEN 175 PRECEDING AND 8 PRECEDING
     ) AS smf_rolling_avg_168h,
-    -- Taze (~5 saat) sinyaller — 2026-08-15 aynı-gün SMF düzeltmesiyle
+    -- Taze (8 saat) sinyaller — 2026-08-15 aynı-gün SMF düzeltmesiyle
     -- mümkün oldu (bkz. dosya başlığı).
-    LAG(base.smf_try, 5) OVER (ORDER BY base.date NULLS FIRST, base.hour NULLS FIRST) AS smf_try_lag_5h,
-    LAG(base.system_direction, 5) OVER (ORDER BY base.date NULLS FIRST, base.hour NULLS FIRST) AS system_direction_lag_5h,
-    -- Same 5h safety boundary as system_direction_lag_5h above — how many
-    -- consecutive hours the direction AS OF T-5 had already held, not
-    -- including the target hour itself.
-    LAG(dp.direction_persistence_hours, 5) OVER (ORDER BY base.date NULLS FIRST, base.hour NULLS FIRST) AS direction_persistence_lag5h
+    LAG(base.smf_try, 8) OVER (ORDER BY base.date NULLS FIRST, base.hour NULLS FIRST) AS smf_try_lag_8h,
+    LAG(base.system_direction, 8) OVER (ORDER BY base.date NULLS FIRST, base.hour NULLS FIRST) AS system_direction_lag_8h
   FROM base
-  LEFT JOIN direction_persistence AS dp
-    ON dp.date = base.date AND dp.hour = base.hour
 )
 SELECT
   *

@@ -3,7 +3,7 @@ smf_walk_forward.py — 5-window walk-forward validation for the SMF 2-stage
 forecaster (ADR-09, 2026-08-25 — see plans/09-smf-forecaster-validation-methodology.md).
 
 Three feature/architecture attempts on 2026-08-25 (gip_gop_spread_lag24,
-direction_persistence_lag5h, CatBoost+RF blend) were all evaluated on a single
+direction_persistence_lag8h, CatBoost+RF blend) were all evaluated on a single
 ~30-day held-out window and all landed the same "wash" way — one metric
 improves while another degrades. ptf_trainer.py solved the same "is a
 single-window comparison trustworthy" problem back on 2026-08-03 with a

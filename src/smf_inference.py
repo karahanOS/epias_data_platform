@@ -18,7 +18,7 @@ import duckdb
 import pandas as pd
 from datetime import datetime, timezone
 from config import MODEL_DIR, db
-from smf_features import build_smf_features, DIRECTION_FEATURE_COLS, PRICE_FEATURE_COLS, DIRECTION_CLASSES
+from smf_features import build_smf_features, smf_from_gap, DIRECTION_FEATURE_COLS, PRICE_FEATURE_COLS, DIRECTION_CLASSES
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("SMFInference")
@@ -61,7 +61,10 @@ FORWARD_PREDICTIONS_TABLE = "gold_smf_forward_predictions"
 #    threshold-agnostic name so a future width tweak doesn't need a third
 #    rename: gold_smf_forward_snapshot_7h -> gold_smf_forward_snapshot.
 FORWARD_SNAPSHOT_TABLE = "gold_smf_forward_snapshot"
-FORWARD_SNAPSHOT_LEAD_HOURS = 1
+# 2026-12-30: 1h -> 2h. GİP closes 1h before delivery, so a 1h-ahead forecast could
+# not be traded on. Rows saved before this went live have a lead of 1h or less
+# (see lead_hours_at_snapshot): do not mix the two when measuring accuracy.
+FORWARD_SNAPSHOT_LEAD_HOURS = 2
 
 # Same lookback as ptf_inference.py — 168 (rolling window) + a day's margin.
 LOOKBACK_HOURS = 204
@@ -76,6 +79,8 @@ def load_model() -> dict:
     """Load the combined direction+price model artifact written by smf_trainer.py."""
     logger.info(f"Loading model from {MODEL_PATH}...")
     artifact = joblib.load(MODEL_PATH)
+    if artifact.get("price_target") != "smf_minus_ptf":
+        raise RuntimeError("This model predicts SMF itself, not SMF - PTF. Retrain with smf_trainer.py.")
     logger.info("Model loaded.")
     return artifact  # {"direction_model", "price_model", "direction_classes", "direction_features", "price_features"}
 
@@ -232,7 +237,7 @@ def _predict_both_stages(artifact: dict, X_direction: pd.DataFrame) -> pd.DataFr
 
     X_price = pd.concat([X_direction, result[_PROBA_COLS]], axis=1)
     X_price = X_price.reindex(columns=price_features).astype("float64")
-    result["predicted_smf"] = price_model.predict(X_price)
+    result["predicted_smf"] = smf_from_gap(price_model.predict(X_price), X_price["ptf_try"])
 
     return result
 

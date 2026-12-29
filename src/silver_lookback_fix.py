@@ -1,5 +1,5 @@
 """
-silver_lookback_fix.py — corrects yesterday's SMF / system_direction / outages
+silver_lookback_fix.py — corrects yesterday's sources (LOOKBACK_SOURCES)
 once late-arriving data has landed.
 
 Root cause (2026-08-18 investigation): SMF/system_direction hours 22-23
@@ -25,7 +25,9 @@ from config import LAKE_ROOT, bronze_frame, write_bronze
 
 logger = logging.getLogger("SilverLookbackFix")
 
-LOOKBACK_SOURCES = {"smf": "get_smf", "system_direction": "get_system_direction", "outages": "get_outages"}
+# idm_transactions/consumption: if the laptop is off in the evening, no later run asks for those hours again.
+LOOKBACK_SOURCES = {"smf": "get_smf", "system_direction": "get_system_direction", "outages": "get_outages",
+                    "idm_transactions": "get_idm_transaction_history", "consumption": "get_realtime_consumption"}
 
 
 def fix_partition(client, source: str, date_str: str) -> int:
@@ -42,3 +44,17 @@ def fix_partition(client, source: str, date_str: str) -> int:
             return 0
     write_bronze(rows, f"bronze/{source}/{date_str}.parquet")
     return silver.run(source, date_str)
+
+
+def fix_day(client, date_str: str) -> dict:
+    """Tries every source before raising, so one failing API call cannot block the others."""
+    counts, failed = {}, []
+    for source in LOOKBACK_SOURCES:
+        try:
+            counts[source] = fix_partition(client, source, date_str)
+        except Exception as exc:
+            logger.exception(f"{source} {date_str} failed")
+            failed.append(f"{source}: {exc}")
+    if failed:
+        raise RuntimeError(f"Lookback {date_str} failed for {failed}; done: {counts}")
+    return counts
