@@ -710,21 +710,6 @@ class EPIASClient:
 
     # ── YENİLENEBİLİR / YEKDEM ───────────────────────────────────────────────
 
-    def get_unlicensed_generation(self, start_date: str, end_date: str) -> list:
-        """YEKDEM lisanssız üretim miktarı (aylık uzlaştırma, ~35g gecikme).
-        POST /v1/renewables/data/unlicensed-generation-amount"""
-        return self._post(
-            "/v1/renewables/data/unlicensed-generation-amount",
-            self._date_body(start_date, end_date),
-        ).get("items", [])
-
-    def get_unlicensed_generation_cost(self, start_date: str, end_date: str) -> list:
-        """Lisanssız üretim maliyeti (aylık). POST /v1/renewables/data/unlicensed-generation-cost"""
-        return self._post(
-            "/v1/renewables/data/unlicensed-generation-cost",
-            self._date_body(start_date, end_date),
-        ).get("items", [])
-
     def get_licensed_realtime_generation(self, start_date: str, end_date: str) -> list:
         """Lisanslı YEKDEM üretimi. POST /v1/renewables/data/licensed-realtime-generation"""
         return self._post(
@@ -883,17 +868,6 @@ class EPIASClient:
         return self._post(
             "/v1/markets/data/market-message-system",
             body_data
-        ).get("items", [])
-
-    def get_dams(self, start_date: str, end_date: str) -> list:
-        """
-        Günlük Baraj Aktif Hacim Verileri.
-        Swagger Referansı: /v1/dams/data/active-volume
-        """
-        self.logger.info(f"Baraj (Dams) hacim verisi çekiliyor: {start_date} -> {end_date}")
-        return self._post(
-            "/v1/dams/data/active-volume",
-            self._date_body(start_date, end_date),
         ).get("items", [])
 
 

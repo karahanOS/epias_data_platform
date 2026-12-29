@@ -114,26 +114,10 @@ EPIAS_SOURCES: dict[str, tuple[str, str, bool, bool, bool]] = {
     "generation":       ("get_realtime_generation",         "bronze/generation",       True,  True,  True),
     "load_estimation":  ("get_load_estimation_plan",        "bronze/load_estimation",  False, True,  True),
     "outages":          ("get_outages",                     "bronze/outages",          True,  True,  True),
-    "dams":             ("get_dams",                        "bronze/dams",             False, True,  True),
     # Stopped 2026-12-20 (daily_eligible=False): nothing in Gold or the dashboard reads
     # them. Existing Silver data is kept; flip back to True to resume ingestion.
     "injection":        ("get_injection_quantity",          "bronze/injection",        True,  False, False),
     "uevcb_list":       ("get_uevcb_list",                  "bronze/uevcb_list",       True,  False, False),
-    # unlicensed: backfill_eligible flipped True 2026-07-30. This source is
-    # published monthly (~35-day lag per get_unlicensed_generation()'s own
-    # docstring), and the daily pipeline's single-day T-35 rolling window
-    # structurally misses most days (only catches a date if it happens to
-    # land exactly on/after that month's settlement). A periodic full-range
-    # historical backfill (which derives partitions from the actual date in
-    # the data, not from the requested ds) is the only way to catch up —
-    # re-run `epias_historical_backfill` scoped to "unlicensed" periodically
-    # (e.g. monthly) until this gets a proper recurring catch-up mechanism.
-    # allow_empty flipped True 2026-07-30 too: the most recent 1-2 months are
-    # legitimately not settled/published yet at any given backfill time (same
-    # "not published yet" shape as the day-ahead-market allow_empty fix
-    # earlier today), so a strict raise-on-empty here would permanently fail
-    # the tail end of every historical backfill run.
-    "unlicensed":       ("get_unlicensed_generation",       "bronze/unlicensed",       True,  True,  True),
     # static reference data: runs daily but not backfilled (no date dimension)
     "participants":     ("get_market_participants",         "bronze/participants",     True,  False, True),
     # backfill-only: not yet promoted to daily pipeline

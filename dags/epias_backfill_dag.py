@@ -86,11 +86,11 @@ SOURCE_CHUNK_DAYS: dict[str, int] = {
 # v[3] = backfill_eligible; v[:3] = (method_name, bronze_path, allow_empty)
 #
 # Optional scoping: set an Airflow Variable to backfill only specific sources
-# instead of the full set (useful for a source added later — e.g. "dams" — or
+# instead of the full set (useful for a source added later — e.g. "outages" — or
 # a narrow gap-repair run for one source over a short date range set via
 # backfill_start_date/backfill_end_date).
-#   airflow variables set backfill_sources_filter "dams"
-#   airflow variables set backfill_sources_filter "dams,load_estimation"
+#   airflow variables set backfill_sources_filter "outages"
+#   airflow variables set backfill_sources_filter "outages,load_estimation"
 # Leave unset (default "") to backfill every eligible source, as before.
 try:
     _sources_filter_raw = Variable.get("backfill_sources_filter", default_var="")
@@ -258,7 +258,7 @@ with DAG(
     # Runs in parallel with EPIAS bronze chunks. Each chunk is independent.
     # Skipped when backfill_sources_filter is set to something that doesn't
     # include "weather" — avoids re-running an already-complete weather
-    # backfill just because another source (e.g. dams) is being targeted.
+    # backfill just because another source (e.g. outages) is being targeted.
     # =========================================================================
     weather_last_task = None
     _run_weather = not BACKFILL_SOURCES_FILTER or "weather" in BACKFILL_SOURCES_FILTER

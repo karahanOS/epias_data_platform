@@ -94,10 +94,8 @@ DATA_DELAYS: Dict[str, int] = {
     "get_res_generation_and_forecast":  0,
     "get_licensed_realtime_generation": 0,
     "get_load_estimation_plan":         0,
-    "get_unlicensed_generation":        35,
     "get_uevcb_list":                   0,
     "get_outages":                      0,
-    "get_dams":                         0,
     # get_interim_mcp: negative delay = LEAD. K.PTF (itiraz-öncesi PTF)
     # teslim gününden ~1 gün önce, GÖP açık artırması kapanır kapanmaz
     # mevcut oluyor — final PTF'nin aksine, teslim gününün kendi 14:00'ini

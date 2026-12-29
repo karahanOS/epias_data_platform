@@ -51,10 +51,6 @@ sources:
         description: "Kaynak bazlı saatlik gerçekleşen üretim (MWh)"
         freshness: {warn_after: {count: 26, period: hour}, error_after: {count: 50, period: hour}}
 
-      - name: unlicensed
-        description: "YEKDEM lisanssız üretim saatlik verileri"
-        freshness: {warn_after: {count: 26, period: hour}, error_after: {count: 50, period: hour}}
-
       - name: res_forecast
         description: "RES (Yenilenebilir Enerji) tahmin vs gerçekleşen"
         freshness: {warn_after: {count: 26, period: hour}, error_after: {count: 50, period: hour}}
@@ -111,10 +107,6 @@ sources:
 
       - name: uevcb_list
         description: "Uzlaştırma birimi listesi"
-
-      - name: dams
-        description: "Baraj doluluk ve rezerv verileri (günlük)"
-        freshness: {warn_after: {count: 30, period: hour}, error_after: {count: 72, period: hour}}
 
       - name: outages
         description: "Santral arıza ve bakım bildirimleri"

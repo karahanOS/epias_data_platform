@@ -52,7 +52,6 @@ SOURCES: dict[str, dict] = {
                                                      "blockBidQuantity", "blockOfferQuantity"]),
     "dam_clearing_by_org": dict(pk=["date", "hour", "organizationId"],
                                 double=(ALL, {"date", "hour", "organizationId", "organizationName"})),
-    "dams":                dict(pk=["date", "basinName"], double=["activeVolume", "waterLevel", "totalCapacity"]),
     "dpp":                 dict(pk=["date", "time"], double=(ALL, {"date", "time", "organizationId", "uevcbId"}),
                                 long=["organizationId", "uevcbId"]),
     "fx_rates":            dict(pk=["date"], ts=[], date_cols=["date"], double=["usdtry", "eurtry"],
@@ -75,7 +74,6 @@ SOURCES: dict[str, dict] = {
     "supply_demand":       dict(pk=["date", "price"], double=["demand", "supply", "price", "matchPrice"]),
     "system_direction":    dict(pk=["date", "hour"]),
     "uevcb_list":          dict(pk=["id"], ts=[], long=["id", "organizationId"]),
-    "unlicensed":          dict(pk=["date"], double=["solar", "wind", "biogas", "biomass", "canalType", "river", "total"]),
 }
 
 

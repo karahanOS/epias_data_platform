@@ -11,7 +11,6 @@ Sayfalar:
   5. 🔋 Arz-Talep & Residual Yük — mart_supply_demand + mart_forecasted_residual_load + mart_ptf_drivers
   6. 🚨 Arz Şoku & Risk          — mart_supply_shock_index
   7. 🔋 SMF Tahmin & ML          — mart_smf_lag_features + gold_smf_predictions (2-stage: yön + fiyat)
-  8. 🌿 Lisanssız Üretim (YEKDEM)— mart_unlicensed_impact
 """
 
 import decimal as _decimal
@@ -117,8 +116,6 @@ DOW_TR = {1:"Paz", 2:"Pzt", 3:"Sal", 4:"Çar", 5:"Per", 6:"Cum", 7:"Cmt"}
 PTF_CAP_TRY         = 4_500  # EPDK cap effective 2026-04-04
 SUPPLY_SHOCK_THRESH = 0.1
 ARBITRAGE_HI_THRESH = 0.05
-HYDRO_STRESS_CRISIS = 0.25
-HYDRO_STRESS_WARN   = 0.50
 
 
 def _v(val, default: float = 0.0) -> float:
@@ -264,13 +261,11 @@ with st.sidebar:
         "🚨 Arz Şoku & Risk",
         "🔋 SMF Tahmin & ML",
         "💰 Trading Sinyalleri",
-        "🌿 Lisanssız Üretim (YEKDEM)",
         "⚡ GİP & Hava Durumu",
         "🏭 Üretim Planı (KGÜP vs KUDÜP)",
         "🔥 PTF Tavan & Minimum Analizi",
         "📈 Çapraz Piyasa Arbitraj",
         "⚡ RES Öngörü Hatası",
-        "💧 Hidrolik & Baraj",
         "⏰ Vardiya Optimizasyonu",
     ], label_visibility="collapsed")
 
@@ -739,7 +734,7 @@ elif page == "🌱 Üretim & Yenilenebilir":
             ORDER BY date, hour
         """)
         df_ren = query(f"""
-            SELECT date, hour, ptf_try, licensed_renewable_mwh, total_unlicensed_mwh,
+            SELECT date, hour, ptf_try, licensed_renewable_mwh,
                    total_green_energy_mwh, residual_load_mwh, total_demand_mwh,
                    total_green_energy_mwh / NULLIF(total_demand_mwh, 0) AS renewable_ratio,
                    EXTRACT(YEAR FROM date) AS year
@@ -1957,98 +1952,6 @@ elif page == "💰 Trading Sinyalleri":
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# PAGE 8 — LİSANSSIZ ÜRETİM (YEKDEM)
-# ══════════════════════════════════════════════════════════════════════════════
-elif page == "🌿 Lisanssız Üretim (YEKDEM)":
-    st.markdown("""
-    <div class='page-header'>
-        <span class='badge'>YEKDEM</span>
-        <h1>Lisanssız Üretim & YEKDEM Piyasa Etkisi</h1>
-        <p>Çatı GES ve küçük ölçekli yenilenebilir — piyasa değeri ve üretim trendi</p>
-    </div>""", unsafe_allow_html=True)
-
-    df = query(f"""
-        SELECT date, total_unlicensed_mwh, ptf_try, estimated_market_value_try,
-               EXTRACT(YEAR FROM date) AS year, EXTRACT(MONTH FROM date) AS month
-        FROM {tbl('mart_unlicensed_impact')}
-        WHERE EXTRACT(YEAR FROM date) = {sel_year}{_month_filter}
-        ORDER BY date
-    """)
-    if df.empty:
-        st.warning(
-            "**Lisanssız üretim verisi bulunamadı.**  \n\n"
-            "Bu sayfanın veri kaynağı (`stg_unlicensed_generation`) EPIAŞ tarafından "
-            "**~35 gün gecikmeyle** yayımlanmaktadır.  \n"
-            "Günlük pipeline 35 gün önceki tarihi çeker — dolayısıyla backfill "
-            "tamamlanmadan bu sayfada veri görünmez.  \n\n"
-            "**Çözüm:**  \n"
-            "1. Airflow backfill DAG'ını tetikleyin: `epias_historical_backfill`  \n"
-            "2. Backfill tamamlandıktan sonra: `dbt run --select mart_unlicensed_impact`"
-        )
-        st.stop()
-
-    st.sidebar.download_button("📥 CSV İndir", df.to_csv(index=False).encode(),
-                               "epias_yekdem.csv", "text/csv")
-
-    dfy = df
-
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Ort Lisanssız Üretim", f"{dfy['total_unlicensed_mwh'].mean():,.0f} MWh")
-    c2.metric("Toplam Üretim", f"{dfy['total_unlicensed_mwh'].sum()/1e6:.2f} TWh")
-    c3.metric("Tahmini Piyasa Değ.", f"₺{dfy['estimated_market_value_try'].sum()/1e9:.2f} Mrd")
-    corr_ptf = dfy["total_unlicensed_mwh"].corr(dfy["ptf_try"])
-    c4.metric("Üretim~PTF Korel.", f"{corr_ptf:.3f}")
-
-    st.markdown("---")
-
-    col_l, col_r = st.columns(2)
-
-    with col_l:
-        fig = make_subplots(specs=[[{"secondary_y": True}]])
-        fig.add_trace(go.Bar(x=dfy["date"], y=dfy["total_unlicensed_mwh"],
-            name="Lisanssız Üretim (MWh)", marker_color="rgba(16,185,129,0.6)"))
-        fig.add_trace(go.Scatter(x=dfy["date"], y=dfy["ptf_try"],
-            name="PTF (TL/MWh)", mode="lines",
-            line=dict(color="#ff6b35", width=1.5)), secondary_y=True)
-        fig.update_layout(**DARK_LAYOUT, height=400,
-            title="Günlük Lisanssız Üretim vs PTF",
-            xaxis=dict(gridcolor="rgba(255,255,255,0.05)"),
-            yaxis=dict(title="MWh", gridcolor="rgba(255,255,255,0.05)"),
-            yaxis2=dict(title="PTF (TL/MWh)", gridcolor="rgba(0,0,0,0)"))
-        st.plotly_chart(fig, use_container_width=True, key="yek_trend")
-
-    with col_r:
-        fig2 = px.scatter(dfy.dropna(subset=["total_unlicensed_mwh","ptf_try"]),
-            x="total_unlicensed_mwh", y="ptf_try",
-            opacity=0.6, trendline="lowess",
-            color_discrete_sequence=["#10b981"],
-            title="Lisanssız Üretim → PTF Baskısı",
-            labels={"total_unlicensed_mwh": "Lisanssız Üretim (MWh)",
-                    "ptf_try": "PTF (TL/MWh)"})
-        dark(fig2)
-        st.plotly_chart(fig2, use_container_width=True, key="yek_scatter")
-
-    # Monthly trend
-    monthly = dfy.groupby("month").agg(
-        mwh=("total_unlicensed_mwh","sum"),
-        value=("estimated_market_value_try","sum")).reset_index()
-    monthly["ay"] = monthly["month"].map(MONTHS_TR)
-
-    fig3 = make_subplots(specs=[[{"secondary_y": True}]])
-    fig3.add_trace(go.Bar(x=monthly["ay"], y=monthly["mwh"]/1e3,
-        name="Üretim (GWh)", marker_color="rgba(16,185,129,0.7)"))
-    fig3.add_trace(go.Scatter(x=monthly["ay"], y=monthly["value"]/1e6,
-        name="Piyasa Değeri (Milyon TL)", mode="lines+markers",
-        line=dict(color="#f59e0b", width=2.5)), secondary_y=True)
-    fig3.update_layout(**DARK_LAYOUT, height=360,
-        title=f"{sel_year} — Aylık Lisanssız Üretim & Tahmini Piyasa Değeri",
-        xaxis=dict(gridcolor="rgba(255,255,255,0.05)"),
-        yaxis=dict(title="GWh", gridcolor="rgba(255,255,255,0.05)"),
-        yaxis2=dict(title="Milyon TL", gridcolor="rgba(0,0,0,0)"))
-    st.plotly_chart(fig3, use_container_width=True, key="yek_monthly")
-
-
-# ══════════════════════════════════════════════════════════════════════════════
 # PAGE 9 — GİP & HAVA DURUMU
 # ══════════════════════════════════════════════════════════════════════════════
 elif page == "⚡ GİP & Hava Durumu":
@@ -2827,171 +2730,6 @@ elif page == "⚡ RES Öngörü Hatası":
         )
         dark(fig_box, height=400)
         st.plotly_chart(fig_box, use_container_width=True, key="fe_monthly_box")
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-# PAGE 14 — HİDROLİK & BARAJ
-# ══════════════════════════════════════════════════════════════════════════════
-elif page == "💧 Hidrolik & Baraj":
-    st.markdown("""
-    <div class='page-header'>
-        <span class='badge'>HİDRO</span>
-        <h1>Hidrolik Rezervuar & Baraj Analizi</h1>
-        <p>Aktif hacim trendleri, stres endeksi ve haftalık değişim — baraj boşalması PTF baskısı sinyali</p>
-    </div>""", unsafe_allow_html=True)
-
-    df_hr = query(f"""
-        SELECT date, dam_id, basin_name, dam_name,
-               active_volume, rolling_90d_min, rolling_90d_max, rolling_90d_avg,
-               rolling_7d_avg, wow_volume_change, wow_volume_change_pct,
-               hydro_stress_index, basin_avg_stress_index,
-               basin_total_active_volume_mwh
-        FROM {tbl('mart_hydro_risk')}
-        WHERE EXTRACT(YEAR FROM date) = {sel_year}{_month_filter}
-        ORDER BY date, dam_id
-    """)
-
-    if df_hr.empty:
-        st.warning(
-            "Baraj verisi bulunamadı. `mart_hydro_risk` tablosu henüz oluşturulmamış.  \n"
-            "Çözüm: `cd epias_dbt && dbt run --select mart_hydro_risk --profiles-dir . --target prod`"
-        )
-        st.stop()
-
-    # ── KPI'lar (basin düzeyinde en son gün) ─────────────────────────────────
-    latest = df_hr[df_hr["date"] == df_hr["date"].max()]
-    avg_stress = latest["hydro_stress_index"].mean()   # NaN until 90-day window fills
-    # fillna(-1) previously made every dam with an unfilled (NaN) stress index
-    # satisfy "< HYDRO_STRESS_CRISIS" and get counted as critical — a false
-    # crisis signal driven by missing data. NaN comparisons are False by
-    # default in pandas, so dropping fillna makes n_critical consistent with
-    # n_warning below, which already excludes NaN rows correctly.
-    n_critical = int((latest["hydro_stress_index"] < HYDRO_STRESS_CRISIS).sum())
-    n_warning  = int(((latest["hydro_stress_index"] >= HYDRO_STRESS_CRISIS) & (latest["hydro_stress_index"] < HYDRO_STRESS_WARN)).sum())
-    total_vol  = latest["active_volume"].sum()
-
-    # Show info banner when stress index isn't usable yet (< 90 days of dam history)
-    n_dates = df_hr["date"].nunique()
-    if pd.isna(avg_stress) or n_dates < 7:
-        st.info(
-            f"ℹ️  Stres endeksi 90 günlük kayan pencere gerektirir — şu an **{n_dates} günlük** baraj "
-            "verisi mevcut.  Aktif hacim grafikleri görünür; stres endeksi daha fazla geçmiş "
-            "verisi geldikçe otomatik olarak dolacak.  \n"
-            "Tam geçmiş için Airflow'dan `epias_historical_backfill` DAG'ını tetikleyin."
-        )
-
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Ort. Stres Endeksi",
-              f"{avg_stress:.2f}" if pd.notna(avg_stress) else "—",
-              help="0=boş, 1=90g max; <0.25 kriz")
-    c2.metric(f"🔴 Kritik Baraj (<{HYDRO_STRESS_CRISIS})", f"{n_critical:,}")
-    c3.metric(f"🟡 Dikkat Barajı ({HYDRO_STRESS_CRISIS}–{HYDRO_STRESS_WARN})", f"{n_warning:,}")
-    c4.metric("Toplam Aktif Hacim", f"{total_vol/1e6:.2f} TWh")
-
-    st.markdown("---")
-
-    # Havza filtreleme
-    basins = ["Tümü"] + sorted(df_hr["basin_name"].dropna().unique().tolist())
-    sel_basin = st.selectbox("🌊 Havza", basins, key="hydro_basin")
-    dfb = df_hr.copy()
-    if sel_basin != "Tümü":
-        dfb = dfb[dfb["basin_name"] == sel_basin]
-
-    col_l, col_r = st.columns(2)
-
-    with col_l:
-        # Günlük toplam aktif hacim trendi
-        daily_vol = dfb.groupby("date")["active_volume"].sum().reset_index()
-        fig_vol = go.Figure(go.Scatter(
-            x=daily_vol["date"], y=daily_vol["active_volume"] / 1e6,
-            mode="lines", line=dict(color="#00d4ff", width=2),
-            fill="tozeroy", fillcolor="rgba(0,212,255,0.07)"))
-        dark(fig_vol, height=360,
-             title="Günlük Toplam Aktif Rezervuar Hacmi",
-             yaxis=dict(title="TWh", gridcolor="rgba(255,255,255,0.05)"))
-        st.plotly_chart(fig_vol, use_container_width=True, key="hyd_vol_trend")
-
-    with col_r:
-        # Stres endeksi dağılımı (en son gün)
-        latest_b = dfb[dfb["date"] == dfb["date"].max()].copy()
-        _stress_labels = ["Kriz (<0.25)", "Dikkat (0.25–0.50)", "Normal (0.50–1.0)", "Fazla (>1.0)"]
-        latest_b["stres_kategori"] = pd.cut(
-            latest_b["hydro_stress_index"],
-            bins=[-0.01, HYDRO_STRESS_CRISIS, HYDRO_STRESS_WARN, 1.01, 99],
-            labels=_stress_labels,
-        )
-        stress_cnt = latest_b["stres_kategori"].value_counts().reset_index()
-        stress_cnt.columns = ["Kategori", "Baraj"]
-        # color_discrete_map keys by category name — value_counts() sorts by
-        # frequency, so positional marker_colors previously attached the wrong
-        # color whenever the largest bucket wasn't literally "Kriz" first.
-        _stress_color_map = dict(zip(_stress_labels, ["#ef4444", "#f59e0b", "#10b981", "#00d4ff"]))
-        fig_stress = px.pie(stress_cnt, names="Kategori", values="Baraj", hole=0.55,
-            color="Kategori", color_discrete_map=_stress_color_map)
-        dark(fig_stress, height=360,
-             title=f"Baraj Stres Dağılımı — {dfb['date'].max().strftime('%d.%m.%Y') if hasattr(dfb['date'].max(), 'strftime') else dfb['date'].max()}")
-        st.plotly_chart(fig_stress, use_container_width=True, key="hyd_stress_pie")
-
-    # Stres endeksi trend + haftalık değişim
-    st.markdown("### 📈 Stres Endeksi Trendi & Haftalık Değişim")
-    col_s1, col_s2 = st.columns(2)
-
-    with col_s1:
-        daily_stress = dfb.groupby("date")["basin_avg_stress_index"].mean().reset_index()
-        fig_si = go.Figure(go.Scatter(
-            x=daily_stress["date"], y=daily_stress["basin_avg_stress_index"],
-            mode="lines", line=dict(color="#f59e0b", width=2)))
-        fig_si.add_hrect(y0=0, y1=HYDRO_STRESS_CRISIS, fillcolor="rgba(239,68,68,0.12)",
-                         line_width=0, annotation_text="Kriz", annotation_position="left")
-        fig_si.add_hrect(y0=HYDRO_STRESS_CRISIS, y1=HYDRO_STRESS_WARN, fillcolor="rgba(245,158,11,0.08)",
-                         line_width=0, annotation_text="Dikkat", annotation_position="left")
-        dark(fig_si, height=360, title="Günlük Ort. Havza Stres Endeksi",
-             yaxis=dict(title="Stres Endeksi [0–1]", gridcolor="rgba(255,255,255,0.05)",
-                        range=[-0.05, 1.15]))
-        st.plotly_chart(fig_si, use_container_width=True, key="hyd_stress_trend")
-
-    with col_s2:
-        # Haftalık değişim dağılımı (son tarih)
-        wow_df = dfb[dfb["date"] == dfb["date"].max()].dropna(subset=["wow_volume_change_pct"])
-        if not wow_df.empty:
-            wow_df = wow_df.sort_values("wow_volume_change_pct")
-            colors = np.where(wow_df["wow_volume_change_pct"] < 0, "#ef4444", "#10b981")
-            fig_wow = go.Figure(go.Bar(
-                x=wow_df["dam_name"], y=wow_df["wow_volume_change_pct"] * 100,
-                marker_color=colors, name="HaH Değişim %"))
-            dark(fig_wow, height=360,
-                 title="Haftalık Hacim Değişimi (%) — Son Gün",
-                 xaxis=dict(tickangle=45, gridcolor="rgba(255,255,255,0.05)"),
-                 yaxis=dict(title="%", gridcolor="rgba(255,255,255,0.05)"))
-            st.plotly_chart(fig_wow, use_container_width=True, key="hyd_wow_bar")
-        else:
-            st.info("Haftalık değişim verisi için yeterli tarihsel veri yok.")
-
-    # Baraj bazlı tablo
-    st.markdown("### 🗄️ Baraj Detay Tablosu (En Son Gün)")
-    tbl_cols = ["dam_name", "basin_name", "active_volume", "hydro_stress_index",
-                "wow_volume_change", "wow_volume_change_pct"]
-    show_cols = [c for c in tbl_cols if c in latest_b.columns]
-    tbl_display = latest_b[show_cols].copy()
-    if "hydro_stress_index" in tbl_display.columns:
-        def _stress_color(v):
-            if pd.isna(v): return ""
-            if v < HYDRO_STRESS_CRISIS: return "background-color: rgba(239,68,68,0.3)"
-            if v < HYDRO_STRESS_WARN:   return "background-color: rgba(245,158,11,0.2)"
-            return ""
-        tbl_display = tbl_display.sort_values("hydro_stress_index")
-        st.dataframe(
-            # Styler.applymap was removed in newer pandas (deprecated since
-            # 2.1.0) — .map is the direct replacement, same elementwise
-            # per-cell semantics.
-            tbl_display.style.map(_stress_color, subset=["hydro_stress_index"]).format(
-                {"active_volume": "{:,.0f}", "hydro_stress_index": "{:.3f}",
-                 "wow_volume_change": "{:+,.0f}", "wow_volume_change_pct": "{:+.1%}"},
-                na_rep="—"
-            ),
-            use_container_width=True,
-            height=400,
-        )
 
 
 # ══════════════════════════════════════════════════════════════════════════════

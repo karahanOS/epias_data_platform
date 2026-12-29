@@ -25,11 +25,11 @@ TABLES = [
     "gold_smf_trading_backtest", "mart_company_gop_activity", "mart_company_production_activity",
     "mart_cross_market_spread", "mart_forecast_error", "mart_forecasted_residual_load",
     "mart_generation_mix", "mart_gip_company_activity", "mart_gip_hourly_reference",
-    "mart_gold_monthly_executive_metrics", "mart_gop_volume_analysis", "mart_hydro_risk",
+    "mart_gold_monthly_executive_metrics", "mart_gop_volume_analysis",
     "mart_merit_order", "mart_price_analysis", "mart_production_plan", "mart_ptf_drivers",
     "mart_ptf_extremes", "mart_ptf_realized", "mart_renawable_impact", "mart_renewable_deep",
     "mart_shift_optimizer", "mart_smf_lag_features", "mart_smf_realized",
-    "mart_supply_shock_index", "mart_unlicensed_impact", "stg_price_ind_bid", "stg_smf",
+    "mart_supply_shock_index", "stg_price_ind_bid", "stg_smf",
     "stg_system_direction", "stg_weather",
 ]
 CSVS = ["smf_direction_importance", "smf_price_importance"]  # written by smf_trainer.py

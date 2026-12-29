@@ -56,11 +56,6 @@ EVENT_TABLES = {
     "stg_outages": {"key_col": "outage_capacity_mwh", "label": "Arıza/Bakım Bildirimleri"},
 }
 
-# Günlük granüllü tablolar (date bazlı)
-DAILY_TABLES = {
-    "stg_dams": {"key_col": "total_storage_mwh", "min_val": 0, "label": "Baraj Depolama"},
-}
-
 # Mart tabloları — temel sağlık kontrolü
 MART_TABLES = [
     "mart_price_analysis",
