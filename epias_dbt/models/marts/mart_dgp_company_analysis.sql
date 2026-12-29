@@ -51,7 +51,8 @@ SELECT
   COALESCE(d.yat_net_mwh, 0.0) AS yat_net_mwh,
   -- ── Net DGP Pozisyonu ─────────────────────────────────────────────────
   -- Pozitif → sistem açık (YAL > YAT); Negatif → sistem fazla
-  COALESCE(u.yal_delivered_mwh, 0.0) - COALESCE(d.yat_delivered_mwh, 0.0) AS net_dgp_mwh,
+  -- YAT is negative at EPİAŞ: adding nets the two, subtracting totals them
+  COALESCE(u.yal_delivered_mwh, 0.0) + COALESCE(d.yat_delivered_mwh, 0.0) AS net_dgp_mwh,
   CASE
     WHEN NULLIF(COALESCE(u.yal_delivered_mwh, 0.0), 0.0) <> 0
     THEN COALESCE(u.yal_zero_price_mwh, 0.0) / NULLIF(COALESCE(u.yal_delivered_mwh, 0.0), 0.0)
@@ -65,7 +66,7 @@ SELECT
     ELSE NULL
   END AS zero_price_ratio_yat,
   -- ── Toplam Regülasyon Aktivitesi ──────────────────────────────────────
-  COALESCE(u.yal_delivered_mwh, 0.0) + COALESCE(d.yat_delivered_mwh, 0.0) AS total_regulation_mwh
+  COALESCE(u.yal_delivered_mwh, 0.0) - COALESCE(d.yat_delivered_mwh, 0.0) AS total_regulation_mwh
 FROM yal AS u
 FULL OUTER JOIN yat AS d
   ON u.date = d.date AND u.hour = d.hour

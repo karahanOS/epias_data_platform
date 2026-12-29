@@ -409,17 +409,17 @@ models:
       - name: date
         tests: [not_null]
 
-  - name: stg_outages_daily
-    description: "Arıza/bakım olayları — GENERATE_DATE_ARRAY ile günlük genişletilmiş"
+  - name: stg_outages_hourly
+    description: "Arıza/bakım nedeniyle kaybedilen kapasite — saatlik (MW)"
     tests:
       - dbt_utils.unique_combination_of_columns:
           combination_of_columns:
-            - id
-            - active_date
+            - date
+            - hour
     columns:
-      - name: id
+      - name: date
         tests: [not_null]
-      - name: active_date
+      - name: hour
         tests: [not_null]
 
   - name: stg_fx_rates

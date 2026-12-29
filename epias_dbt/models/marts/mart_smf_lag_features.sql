@@ -66,21 +66,23 @@ WITH base AS (
     -- LAG(smf_try, N) tekniğinin birebir aynısı.
     LAG(base.smf_try, 24) OVER (ORDER BY base.date NULLS FIRST, base.hour NULLS FIRST) AS smf_try_lag_24h,
     LAG(base.smf_try, 168) OVER (ORDER BY base.date NULLS FIRST, base.hour NULLS FIRST) AS smf_try_lag_168h,
+    -- Windows end at T-5: SMF is published ~5 hours late, so T-1..T-4 is never
+    -- available when a forecast is made.
     AVG(base.smf_try) OVER (
       ORDER BY base.date NULLS FIRST, base.hour NULLS FIRST
-      ROWS BETWEEN 24 PRECEDING AND 1 PRECEDING
+      ROWS BETWEEN 28 PRECEDING AND 5 PRECEDING
     ) AS smf_rolling_avg_24h,
     MAX(base.smf_try) OVER (
       ORDER BY base.date NULLS FIRST, base.hour NULLS FIRST
-      ROWS BETWEEN 24 PRECEDING AND 1 PRECEDING
+      ROWS BETWEEN 28 PRECEDING AND 5 PRECEDING
     ) AS smf_rolling_max_24h,
     MIN(base.smf_try) OVER (
       ORDER BY base.date NULLS FIRST, base.hour NULLS FIRST
-      ROWS BETWEEN 24 PRECEDING AND 1 PRECEDING
+      ROWS BETWEEN 28 PRECEDING AND 5 PRECEDING
     ) AS smf_rolling_min_24h,
     AVG(base.smf_try) OVER (
       ORDER BY base.date NULLS FIRST, base.hour NULLS FIRST
-      ROWS BETWEEN 168 PRECEDING AND 1 PRECEDING
+      ROWS BETWEEN 172 PRECEDING AND 5 PRECEDING
     ) AS smf_rolling_avg_168h,
     -- Taze (~5 saat) sinyaller — 2026-08-15 aynı-gün SMF düzeltmesiyle
     -- mümkün oldu (bkz. dosya başlığı).

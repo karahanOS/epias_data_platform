@@ -177,7 +177,7 @@ SMF_DBT_SELECT: list[str] = [
 # SMF_HOURLY_SOURCES or the SMF marts' inputs change.
 SMF_DBT_EXCLUDE_DAILY_ONLY: list[str] = [
     "stg_dam_clearing", "stg_fx_rates", "stg_generation", "stg_idm_transactions",
-    "mart_gip_company_activity", "stg_load_vs_actual",
+    "mart_gip_hourly_reference", "stg_load_vs_actual",
     "stg_weather",
 ]
 

@@ -10,12 +10,9 @@
 -- feature here (not the target) — PTF for any given hour is fixed ~14:00 TRT
 -- the day before delivery, so by the time we're forecasting SMF for that hour
 -- (whether later today or a future day), PTF is already known. ptf_try below
--- is a direct (date,hour) join against mart_ptf_realized (not lagged, not
--- frozen) — NULL only for target hours whose own day-ahead auction hasn't
--- cleared yet (a genuine "don't know yet", same honesty as every other column
--- here).
--- smf_try_lag_24h/168h use the same DATE_SUB-join technique as PTF's own
--- lag24/168, always resolvable regardless of forecast horizon. smf_try_lag_5h
+-- is the price for that hour, or the latest known price for the same hour of day
+-- when the target's own day-ahead auction hasn't cleared yet.
+-- smf_try_lag_24h falls back to the latest settled day for the same hour. smf_try_lag_5h
 -- / system_direction_lag_5h are NEW (2026-08-15 same-day SMF fix — see
 -- mart_smf_lag_features.sql's header) and use the same frozen-latest-value +
 -- lead-time decay pattern ADR-0005 already established for ptf_lag_1h,
@@ -65,27 +62,38 @@ WITH targets AS (
     )
   GROUP BY
     hour
-), shock AS (
+), outages AS (
   SELECT
     date,
-    supply_shock_index,
-    total_outage_mwh
-  FROM {{ ref('mart_supply_shock_index') }}
-), shock_trend AS (
+    hour,
+    known_outage_mw
+  FROM {{ ref('stg_outages_hourly') }}
+-- "Lag 24" inputs: the most recent earlier day whose value for this hour is known.
+-- That is yesterday when it has settled, as in training, and the day before for
+-- tomorrow's later hours. Never 0 for "not known yet".
+), settled AS (
   SELECT
     date,
-    AVG(supply_shock_index) OVER (ORDER BY date NULLS FIRST ROWS BETWEEN 6 PRECEDING AND CURRENT ROW) AS supply_shock_trend_7d
-  FROM {{ ref('mart_supply_shock_index') }}
-), cross_lag AS (
+    hour,
+    dgp_smf_try,
+    yal_delivered_mwh,
+    yat_delivered_mwh,
+    net_dgp_mwh
+  FROM {{ ref('mart_cross_market_spread') }}
+  WHERE
+    NOT dgp_smf_try IS NULL
+), settled_gip AS (
   SELECT
     date,
     hour,
     arbitrage_opportunity_score,
-    yal_delivered_mwh,
-    yat_delivered_mwh,
-    net_dgp_mwh,
     gip_gop_spread_try
   FROM {{ ref('mart_cross_market_spread') }}
+  WHERE
+    NOT dgp_smf_try IS NULL
+    AND NOT gip_vwap_try IS NULL
+    -- trades load once a day, so the newest trade day is incomplete
+    AND date < (SELECT MAX(trade_date) FROM {{ ref('stg_idm_transactions') }})
 -- PTF for the target hour itself — safe, known ahead (see header). Coalesces
 -- final PTF with pre-appeal K.PTF, same "best known real price" source
 -- ptf_inference.py's own forward anti-join already relies on.
@@ -95,12 +103,6 @@ WITH targets AS (
     hour,
     ptf_try
   FROM {{ ref('mart_ptf_realized') }}
-), smf_lag24 AS (
-  SELECT
-    date,
-    hour,
-    smf_try
-  FROM {{ ref('stg_smf') }}
 ), smf_lag168 AS (
   SELECT
     date,
@@ -200,16 +202,14 @@ WITH targets AS (
       ) / COALESCE(a.total_aic_mwh, aha.avg_aic_by_hour)
       ELSE NULL
     END AS capacity_utilization_ratio,
-    COALESCE(sh.supply_shock_index, 0) AS supply_shock_index,
-    COALESCE(sh.total_outage_mwh, 0) AS total_outage_mwh,
-    COALESCE(st.supply_shock_trend_7d, 0) AS supply_shock_trend_7d,
-    COALESCE(cl.arbitrage_opportunity_score, 0) AS arb_score_lag24,
-    COALESCE(cl.yal_delivered_mwh, 0) AS yal_lag24,
-    COALESCE(cl.yat_delivered_mwh, 0) AS yat_lag24,
-    COALESCE(cl.net_dgp_mwh, 0) AS net_dgp_lag24,
-    cl.gip_gop_spread_try AS gip_gop_spread_lag24,
+    COALESCE(o.known_outage_mw, 0) AS known_outage_mw,
+    sg.arbitrage_opportunity_score AS arb_score_lag24,
+    st.yal_delivered_mwh AS yal_lag24,
+    st.yat_delivered_mwh AS yat_lag24,
+    st.net_dgp_mwh AS net_dgp_lag24,
+    sg.gip_gop_spread_try AS gip_gop_spread_lag24,
     pt.ptf_try AS ptf_try,
-    sl24.smf_try AS smf_try_lag_24h,
+    st.dgp_smf_try AS smf_try_lag_24h,
     sl168.smf_try AS smf_try_lag_168h,
     ls.frozen_smf_lag_5h AS raw_smf_try_lag_5h,
     ls.frozen_smf_rolling_avg_24h AS raw_smf_rolling_avg_24h,
@@ -227,20 +227,15 @@ WITH targets AS (
     ON a.date = t.date AND a.hour = t.hour
   LEFT JOIN aic_hourly_avg AS aha
     ON aha.hour = t.hour
-  LEFT JOIN shock AS sh
-    ON sh.date = t.date
-  LEFT JOIN shock_trend AS st
-    ON st.date = t.date
-  LEFT JOIN cross_lag AS cl
-    ON cl.date = (
-      t.date - INTERVAL '1' DAY
-    ) AND cl.hour = t.hour
-  LEFT JOIN ptf_target AS pt
-    ON pt.date = t.date AND pt.hour = t.hour
-  LEFT JOIN smf_lag24 AS sl24
-    ON sl24.date = (
-      t.date - INTERVAL '1' DAY
-    ) AND sl24.hour = t.hour
+  LEFT JOIN outages AS o
+    ON o.date = t.date AND o.hour = t.hour
+  ASOF LEFT JOIN settled AS st
+    ON st.hour = t.hour AND t.date > st.date
+  ASOF LEFT JOIN settled_gip AS sg
+    ON sg.hour = t.hour AND t.date > sg.date
+  -- before the day-ahead auction clears, the latest known price for the same hour
+  ASOF LEFT JOIN ptf_target AS pt
+    ON pt.hour = t.hour AND t.date >= pt.date
   LEFT JOIN smf_lag168 AS sl168
     ON sl168.date = (
       t.date - INTERVAL '7' DAY
@@ -257,9 +252,7 @@ SELECT
   forecasted_res_mwh,
   forecasted_residual_load_mwh,
   capacity_utilization_ratio,
-  supply_shock_index,
-  total_outage_mwh,
-  supply_shock_trend_7d,
+  known_outage_mw,
   arb_score_lag24,
   yal_lag24,
   yat_lag24,
@@ -270,22 +263,20 @@ SELECT
   smf_try_lag_168h,
   system_direction_lag_5h,
   direction_persistence_lag5h,
-  -- EXP(-lead_hours/5): identity (decay=1) at lead_hours=0 (the frozen value
-  -- really is ~5h old, matching the signal's native lag), ~37% weight left
-  -- at 5h further out, decaying toward the stable 168h anchor as staleness
-  -- grows — same shape as ADR-0005's ptf_lag_1h decay, scaled to this
-  -- signal's own lag instead of borrowing PTF's 24h forecast-horizon constant.
-  EXP(-lead_hours / 5) * raw_smf_try_lag_5h + (
-    1 - EXP(-lead_hours / 5)
+  -- lead_hours counts from the latest settled hour. Up to 5 the value is at least as
+  -- fresh as smf_try_lag_5h in training, so it is used as is; beyond that it decays
+  -- toward the 168h average.
+  EXP(-GREATEST(lead_hours - 5, 0) / 5) * raw_smf_try_lag_5h + (
+    1 - EXP(-GREATEST(lead_hours - 5, 0) / 5)
   ) * smf_rolling_avg_168h AS smf_try_lag_5h,
-  EXP(-lead_hours / 5) * raw_smf_rolling_avg_24h + (
-    1 - EXP(-lead_hours / 5)
+  EXP(-GREATEST(lead_hours - 5, 0) / 5) * raw_smf_rolling_avg_24h + (
+    1 - EXP(-GREATEST(lead_hours - 5, 0) / 5)
   ) * smf_rolling_avg_168h AS smf_rolling_avg_24h,
-  EXP(-lead_hours / 5) * raw_smf_rolling_max_24h + (
-    1 - EXP(-lead_hours / 5)
+  EXP(-GREATEST(lead_hours - 5, 0) / 5) * raw_smf_rolling_max_24h + (
+    1 - EXP(-GREATEST(lead_hours - 5, 0) / 5)
   ) * smf_rolling_avg_168h AS smf_rolling_max_24h,
-  EXP(-lead_hours / 5) * raw_smf_rolling_min_24h + (
-    1 - EXP(-lead_hours / 5)
+  EXP(-GREATEST(lead_hours - 5, 0) / 5) * raw_smf_rolling_min_24h + (
+    1 - EXP(-GREATEST(lead_hours - 5, 0) / 5)
   ) * smf_rolling_avg_168h AS smf_rolling_min_24h,
   smf_rolling_avg_168h
 FROM joined

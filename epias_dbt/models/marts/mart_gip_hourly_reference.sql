@@ -31,6 +31,8 @@ SELECT
   SUM(quantity_mwh) AS gip_volume_mwh,
   COUNT(*) AS gip_transaction_count
 FROM {{ ref('stg_idm_transactions') }}
+WHERE
+  NOT is_multi_hour_block
 GROUP BY
   date,
   hour

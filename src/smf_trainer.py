@@ -368,7 +368,7 @@ def train_direction_classifier(df: pd.DataFrame) -> tuple:
     """Returns (final_model, oof_probabilities_df, y_encoded, accuracy_metrics).
     Stage 1 architecture controlled by DIRECTION_ARCHITECTURE ("plain" |
     "blend" | "ordinal") — see that constant's comment above."""
-    features = [c for c in DIRECTION_FEATURE_COLS if c in df.columns]
+    features = DIRECTION_FEATURE_COLS  # a missing column must fail, not be dropped silently
     y_raw = df["system_direction"].values
     y = pd.Categorical(y_raw, categories=DIRECTION_CLASSES).codes  # fixed encoding
 
@@ -535,7 +535,7 @@ def train_price_regressor(df: pd.DataFrame, oof_proba: pd.DataFrame) -> tuple:
     covered = df_with_proba.dropna(subset=_PROBA_COLS)
     logger.info(f"Price regressor training set (OOF-covered rows): {len(covered):,}/{len(df):,}")
 
-    features = [c for c in PRICE_FEATURE_COLS if c in covered.columns]
+    features = PRICE_FEATURE_COLS
 
     split_date = covered.index.max() - pd.Timedelta(days=30)
     X_train = _to_float(covered.loc[covered.index <  split_date, features])

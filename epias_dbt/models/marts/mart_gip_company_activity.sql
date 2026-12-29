@@ -11,8 +11,8 @@
 -- filtered SELECT prunes correctly (this isn't the MERGE-doesn't-prune case,
 -- since insert_overwrite's read step is a plain SELECT).
 SELECT
-  date AS trade_date,
-  hour,
+  trade_date,
+  trade_hour AS hour,
   contract_name,
   COUNT(id) AS total_transaction_count,
   AVG(price_try) AS avg_transaction_price_try,

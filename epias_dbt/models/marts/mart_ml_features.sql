@@ -40,10 +40,9 @@ WITH pricing AS (
 ), outages AS (
   SELECT
     date,
-    SUM(outage_capacity_mwh) AS total_outage_mwh
-  FROM {{ ref('stg_outages') }}
-  GROUP BY
-    1
+    hour,
+    known_outage_mw
+  FROM {{ ref('stg_outages_hourly') }}
 -- ── GÖP Piyasa Hacmi & Imbalance ─────────────────────────────────────────
 -- Tschora et al.: buy/sell volume imbalance consistently top-3 feature for DAM EPF
 ), dam AS (
@@ -120,13 +119,13 @@ WITH pricing AS (
   FROM {{ ref('stg_imbalance') }}
 -- ── GİP-GÖP Fiyat Farkı (Spread Sinyali) ────────────────────────────────
 -- Maciejowska et al.: GİP-DAM spread predicts next-hour PTF direction
--- Günlük ortalama GİP fiyatı (saatlik GİP verisi mart_gip_company_activity'de)
+-- Günlük ortalama GİP fiyatı (teslimat gününe göre, hacim ağırlıklı)
 ), gip_daily AS (
   SELECT
-    trade_date,
-    AVG(avg_transaction_price_try) AS avg_gip_price_try,
-    SUM(total_volume_mwh) AS total_gip_volume_mwh
-  FROM {{ ref('mart_gip_company_activity') }}
+    date,
+    SUM(gip_vwap_try * gip_volume_mwh) / NULLIF(SUM(gip_volume_mwh), 0) AS avg_gip_price_try,
+    SUM(gip_volume_mwh) AS total_gip_volume_mwh
+  FROM {{ ref('mart_gip_hourly_reference') }}
   GROUP BY
     1
 -- ── USD/TRY Kur Özellikleri ───────────────────────────────────────────────
@@ -184,7 +183,7 @@ SELECT
   COALESCE(d.matched_offers_mwh, 0) AS gop_matched_offers_mwh,
   COALESCE(d.gop_volume_imbalance_mwh, 0) AS gop_volume_imbalance_mwh,
   -- ── 4. Kapasite Sıkışıklığı ───────────────────────────────────────────
-  COALESCE(o.total_outage_mwh, 0) AS total_outage_mwh,
+  COALESCE(o.known_outage_mw, 0) AS known_outage_mw,
   COALESCE(a.total_aic_mwh, 0) AS total_aic_mwh,
   CASE
     WHEN a.total_aic_mwh <> 0
@@ -249,7 +248,7 @@ LEFT JOIN load_est AS l
 LEFT JOIN res_forecast AS r
   ON p.date = r.date AND p.hour = r.hour
 LEFT JOIN outages AS o
-  ON p.date = o.date
+  ON p.date = o.date AND p.hour = o.hour
 LEFT JOIN dam AS d
   ON p.date = d.date AND p.hour = d.hour
 LEFT JOIN aic AS a
@@ -259,7 +258,7 @@ LEFT JOIN gen AS g
 LEFT JOIN imbalance AS imb
   ON p.date = imb.date AND p.hour = imb.hour
 LEFT JOIN gip_daily AS gd
-  ON p.date = gd.trade_date
+  ON p.date = gd.date
 LEFT JOIN consumption AS c
   ON p.date = c.date AND p.hour = c.hour
 LEFT JOIN weather_nat AS w

@@ -58,6 +58,8 @@ WITH gop AS (
     MAX(price_try) AS gip_max_price_try,
     MAX(price_try) - MIN(price_try) AS gip_price_range_try
   FROM {{ ref('stg_idm_transactions') }}
+  WHERE
+    NOT is_multi_hour_block
   GROUP BY
     1,
     2
@@ -82,14 +84,14 @@ WITH gop AS (
     ON sd.date = imb.date AND sd.hour = imb.hour
 -- ── DGP Regülasyon Hacimleri (Sistem geneli YAL / YAT) ───────────────────
 -- Pozitif YAL teslimi → sistem açık kalmış → SMF yüksek
--- Pozitif YAT teslimi → sistem fazla → SMF düşük
+-- YAT teslimi EPİAŞ'ta NEGATİF gelir → sistem fazla → SMF düşük; net = YAL + YAT
 ), dgp_vol AS (
   SELECT
     u.date,
     u.hour,
     COALESCE(u.up_regulation_delivered_mwh, 0) AS yal_delivered_mwh,
     COALESCE(d.down_regulation_delivered_mwh, 0) AS yat_delivered_mwh,
-    COALESCE(u.up_regulation_delivered_mwh, 0) - COALESCE(d.down_regulation_delivered_mwh, 0) AS net_dgp_mwh
+    COALESCE(u.up_regulation_delivered_mwh, 0) + COALESCE(d.down_regulation_delivered_mwh, 0) AS net_dgp_mwh
   FROM {{ ref('stg_order_up') }} AS u
   LEFT JOIN {{ ref('stg_order_down') }} AS d
     ON u.date = d.date AND u.hour = d.hour

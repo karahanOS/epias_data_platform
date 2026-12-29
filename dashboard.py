@@ -114,7 +114,7 @@ DOW_TR = {1:"Paz", 2:"Pzt", 3:"Sal", 4:"Çar", 5:"Per", 6:"Cum", 7:"Cmt"}
 
 # Regulatory / threshold constants — update here when regulations change
 PTF_CAP_TRY         = 4_500  # EPDK cap effective 2026-04-04
-SUPPLY_SHOCK_THRESH = 0.1
+SUPPLY_SHOCK_THRESH = 0.2  # outage MWh / available MWh; about 9% of days since 2023 exceed it
 ARBITRAGE_HI_THRESH = 0.05
 
 
