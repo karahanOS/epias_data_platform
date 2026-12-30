@@ -28,7 +28,7 @@ WITH deduped AS (
     CAST(wasteheat AS DOUBLE) AS waste_heat_generation_mwh,
     ROW_NUMBER() OVER (
       PARTITION BY CAST(CAST(CAST(date AS TIMESTAMPTZ) AS TIMESTAMP) AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Istanbul' AS DATE), CAST(SUBSTRING(CAST(hour AS TEXT), 1, 2) AS BIGINT)
-      ORDER BY _record_hash DESC
+      ORDER BY year DESC, month DESC, day DESC -- the same hour can sit in two day files: the later fetch wins
     -- API'den aynı saat için gelen olası çift kayıtları önlemek için Row Number
     ) AS rn
   FROM {{ source('silver', 'generation') }}
@@ -39,3 +39,5 @@ SELECT
 FROM deduped
 WHERE
   rn = 1
+  -- EPİAŞ fills an hour in steps: 07:00 had 18,226 MWh at 08:33, 34,346 at 09:20 and 36,187 from 09:35
+  AND date + TO_HOURS(hour) <= CAST(NOW() AT TIME ZONE 'Asia/Istanbul' AS TIMESTAMP) - INTERVAL '3' HOUR

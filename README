@@ -56,11 +56,11 @@ Hata durumunda: Airflow, Gmail SMTP üzerinden `mehmetkarahanc@gmail.com` adresi
 
 ## 🛰️ Veri Akışı (Pipeline)
 
-1. **Ingestion (Bronze):** `src/epias_client.py`, `src/weather_client.py` ve `src/fx_client.py` ile veriler çekilir; ana DAG (`dags/epias_dag.py`, DAG id: `epias_medallion_pipeline_v3`) **saatlik** (`schedule_interval="0 * * * *"`) çalışarak GCS'e (`gs://epias-data-lake/bronze/...`) ham Parquet olarak yazar. Kaynak tanımlarının tek doğrusu `dags/epias_sources.py`'dir (method, GCS yolu, backfill/daily uygunluğu).
+1. **Ingestion (Bronze):** `src/epias_client.py`, `src/weather_client.py` ve `src/fx_client.py` ile veriler çekilir; ana DAG (`dags/epias_dag.py`, DAG id: `epias_medallion_pipeline_v3`) **saatlik** (`schedule_interval="10 * * * *"`) çalışarak GCS'e (`gs://epias-data-lake/bronze/...`) ham Parquet olarak yazar. Kaynak tanımlarının tek doğrusu `dags/epias_sources.py`'dir (method, GCS yolu, backfill/daily uygunluğu).
 2. **Transformation (Silver):** Silver katmanı artık container içinde çalışan Spark yerine **Dataproc Serverless** üzerinde çalışıyor (`DataprocCreateBatchOperator`, ADR-0002). Kaynaklar `DATAPROC_POOL_SIZE=2` grup halinde konsolide ediliyor (ADR-0003) — cold-start maliyetini (~3-4 dk) 24 kez yerine 2 kez ödemek için.
 3. **Warehouse (Gold):** Silver veriler BigQuery'e köprülenir (`src/load_to_bigquery.py`) ve `epias_dbt/` altındaki dbt modelleri `dbt build --fail-fast` ile staging → marts katmanlarını üretir; hatalı bir model, üzerine kurulu mart'ların o saat build edilmesini durdurur (ADR-0004).
 4. **SMF Tahminleme (ML):** Sistem Marjinal Fiyatı (SMF) için iki çıktı üretilir. Sistem yönünü (`system_direction`: enerji açığı/fazlası) bir `CatBoostClassifier` tahmin eder. Fiyat tahmini için model yoktur: o anki GİP fiyatı, henüz işlem yoksa PTF kullanılır (XGBoost fiyat modeli bu kuralı geçemediği için 2026-12-30'da kaldırıldı).
-   - `dags/epias_smf_training_weekly.py` (`epias_smf_training_weekly`, pazartesi 04:00 UTC): `src/smf_trainer.py` ile Optuna + TimeSeriesSplit tabanlı tam yeniden eğitim; model artifact'ı GCS'e yazılır.
+   - `dags/epias_smf_training_weekly.py` (`epias_smf_training_weekly`, pazartesi 04:00 UTC): `src/smf_trainer.py` ile sabit ayarlarla tam yeniden eğitim (yaklaşık 1 dakika); model artifact'ı GCS'e yazılır.
    - `dags/smf_inference_dag.py` (`smf_hourly_inference`, saatlik): `src/smf_inference.py` GCS'ten modeli yükler; backtest (`gold_smf_predictions`), ileriye dönük tahmin (`gold_smf_forward_predictions`) ve sabit 7 saat öncesi snapshot'ı (`gold_smf_forward_snapshot_7h`) BigQuery'e yazar. Feature'lar `src/smf_features.py` ve `mart_smf_lag_features` / `mart_smf_forward_features` mart'larından gelir.
    - `src/smf_trading_signal.py` (ADR-08): DUY Madde 28 dengesizlik formülü altında (açık: `GREATEST(PTF,SMF)×1.03`, fazla: `LEAST(PTF,SMF)×0.97`) "GİP'te şimdi kapat" ile "SMF'de dengesizliği kabul et" arasındaki beklenen maliyeti, tahmin belirsizliğini de hesaba katarak (Jensen eşitsizliği) saatlik olarak hesaplar. Bu bir **karar destek** sistemidir; emir iletmez.
    - Doğrulama araçları: `src/smf_walk_forward.py`, `src/smf_direction_model_comparison.py`; sonuçları `models/*.csv` altındadır (ADR-09: önce doğrula, sonra iterasyon yap — persistence/GİP-GÖP spread/blend denemeleri net fayda göstermediği için devreye alınmadı).
@@ -170,7 +170,7 @@ dbt Path ve Kütüphane bağımlılıkları: Python 3.8 uyumluluğu için `dbt-c
 
 **UTC tarih kesme hatası sınıfı:** Staging modellerinde `CAST(ts AS DATE)` UTC'de keserek TRT'nin ilk 3 saatini bir önceki güne yazıyordu; 13 staging modelde düzeltildi. Yeni staging modelleri bu kalıba karşı kontrol edilmelidir.
 
-**Neden SMF tahmini karar destek, işlem değil?** Model gerçek ama gürültülü bir avantaj sağlıyor (2 saat önce yön doğruluğu ~%63, T-24h kuralı ~%56; 6 saat ve sonrasında fark 1–2 puan); bu yüzden çıktı emir iletmek yerine trader'a beklenen maliyet karşılaştırması sunuyor (ADR-08, ADR-09).
+**Neden SMF tahmini karar destek, işlem değil?** Model gerçek ama gürültülü bir avantaj sağlıyor (yön doğruluğu 2 saat önce ~%67, 6–12 saat önce ~%62; T-24h kuralı ~%56); bu yüzden çıktı emir iletmek yerine trader'a beklenen maliyet karşılaştırması sunuyor (ADR-08, ADR-09).
 
 **Maliyet:** BigQuery maliyetinin büyük kısmı, incremental olmayan mart'ların `stg_idm_transactions`'ı her çalışmada tam taramasından geliyordu; bu kalıp birkaç mart'ta düzeltildi. Yeni mart'lar bu açıdan gözden geçirilmelidir.
 

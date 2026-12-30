@@ -29,7 +29,7 @@ WITH deduped AS (
     CAST(diger AS DOUBLE) AS other_mwh,
     ROW_NUMBER() OVER (
       PARTITION BY CAST(CAST(CAST(date AS TIMESTAMPTZ) AS TIMESTAMP) AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Istanbul' AS DATE), CAST(SUBSTRING(CAST(time AS TEXT), 1, 2) AS BIGINT)
-      ORDER BY _record_hash DESC
+      ORDER BY year DESC, month DESC, day DESC -- the same hour can sit in two day files: the later fetch wins
     -- Cross-Hive-partition duplication (same class as stg_generation/stg_pricing etc.):
     -- raw `date` is a full UTC timestamp and `time` is the Turkish-local hour label,
     -- so the last few UTC hours of a day land in the NEXT day's local-hour partition

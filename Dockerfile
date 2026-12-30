@@ -30,5 +30,5 @@ ENV PATH="${PATH}:/home/airflow/.local/bin:/home/airflow/dbt-venv/bin"
 # numpy<2: bu sklearn pini numpy 2 ABI'sine derlenmedi; pyarrow 17 numpy 1 ile çalışan son seri.
 RUN pip install --no-cache-dir \
     "duckdb==2.0.1" "pandas==2.2.3" "numpy<2" requests "pyarrow==17.0.0" python-dotenv \
-    "scikit-learn==1.3.2" "catboost==1.2.10" optuna "holidays==0.85" \
+    "scikit-learn==1.3.2" "catboost==1.2.10" \
     openmeteo-requests requests-cache retry-requests

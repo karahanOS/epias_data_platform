@@ -8,7 +8,6 @@ identical here.
 
 """
 
-import holidays
 import numpy as np
 import pandas as pd
 
@@ -21,8 +20,6 @@ import pandas as pd
 ORDINAL_RANK = {"ENERGY_DEFICIT": 0, "IN_BALANCE": 1, "ENERGY_SURPLUS": 2}
 _ORDINAL_ORDER = ["ENERGY_DEFICIT", "IN_BALANCE", "ENERGY_SURPLUS"]
 
-_TR_HOLIDAYS = holidays.Turkey(years=range(2020, 2031))
-
 _DIRECTION_VALUES = ["ENERGY_DEFICIT", "ENERGY_SURPLUS", "IN_BALANCE"]
 
 
@@ -32,149 +29,54 @@ def smf_from_gap(gap, ptf):
 
 
 def build_smf_features(df: pd.DataFrame) -> pd.DataFrame:
-    """
-    Shared SMF feature engineering for training and inference.
-
-    Expects a DataFrame with a naive UTC DatetimeIndex and at
-    minimum the column ``smf_try``. All other columns are optional — the
-    function falls back gracefully when source columns are absent.
-
-    Additional columns used when present (all come from mart_smf_lag_features):
-        smf_try_lag_8h, smf_try_lag_24h, smf_try_lag_168h
-        smf_rolling_avg_24h, smf_rolling_max_24h, smf_rolling_min_24h, smf_rolling_avg_168h
-        system_direction, system_direction_lag_8h
-        ptf_try
-        forecasted_load_mwh, forecasted_res_mwh, forecasted_residual_load_mwh
-        capacity_utilization_ratio
-        yal_lag24, yat_lag24, net_dgp_lag24, arb_score_lag24
-        known_outage_mw
-    """
+    """Adds the hour of day in Turkey time as a circle, for training and inference.
+    Expects a naive UTC DatetimeIndex. Every other input comes from the Gold marts."""
     df = df.copy()
-
-    # ── Calendar features ─────────────────────────────────────────────────────
-    local = df.index + pd.Timedelta(hours=3)  # Turkey time, no DST since 2016
-    df["hour"]        = local.hour
-    df["day_of_week"] = local.dayofweek
-    df["month"]       = local.month
-    df["is_weekend"]  = df["day_of_week"].isin([5, 6]).astype(int)
-
-    df["is_holiday"] = local.date
-    df["is_holiday"] = df["is_holiday"].apply(
-        lambda d: 1 if d in _TR_HOLIDAYS else 0
-    ).astype(int)
-
-    df["hour_sin"] = np.sin(2 * np.pi * df["hour"] / 24)
-    df["hour_cos"] = np.cos(2 * np.pi * df["hour"] / 24)
-
-    # ── SMF lag / rolling features ────────────────────────────────────────────
-    # If pre-computed lag columns already exist (from mart_smf_lag_features) use
-    # them as-is. Otherwise compute from the series — useful during inference
-    # when the caller builds a small window from recent history.
-    if "smf_try_lag_8h" not in df.columns:
-        df["smf_try_lag_8h"]   = df["smf_try"].shift(8)
-    if "smf_try_lag_24h" not in df.columns:
-        df["smf_try_lag_24h"]  = df["smf_try"].shift(24)
-    if "smf_try_lag_168h" not in df.columns:
-        df["smf_try_lag_168h"] = df["smf_try"].shift(168)
-
-    if "smf_rolling_avg_24h" not in df.columns:
-        df["smf_rolling_avg_24h"]  = df["smf_try"].shift(8).rolling(24).mean()
-    if "smf_rolling_max_24h" not in df.columns:
-        df["smf_rolling_max_24h"]  = df["smf_try"].shift(8).rolling(24).max()
-    if "smf_rolling_min_24h" not in df.columns:
-        df["smf_rolling_min_24h"]  = df["smf_try"].shift(8).rolling(24).min()
-    if "smf_rolling_avg_168h" not in df.columns:
-        df["smf_rolling_avg_168h"] = df["smf_try"].shift(8).rolling(168).mean()
-
-    # ── System direction (persistence input feature — NOT the target) ────────
-    # One-hot encode system_direction_lag_8h into fixed-name flag columns so
-    # XGBoost gets numeric input regardless of which classes happen to appear
-    # in a given training/inference window.
-    if "system_direction_lag_8h" not in df.columns:
-        df["system_direction_lag_8h"] = (
-            df["system_direction"].shift(8) if "system_direction" in df.columns else None
-        )
-    for val in _DIRECTION_VALUES:
-        col = f"direction_lag8h_{val.lower()}"
-        df[col] = (df["system_direction_lag_8h"] == val).astype(int)
-
+    angle = 2 * np.pi * (df.index + pd.Timedelta(hours=3)).hour / 24  # no DST since 2016
+    df["hour_sin"], df["hour_cos"] = np.sin(angle), np.cos(angle)
     return df
 
 
 # ── Canonical feature lists ────────────────────────────────────────────────────
 # Order is fixed so joblib-serialised models stay compatible across retrains.
+# 2026-12-30: cut from 48 candidates to 24. Each one was shuffled on 5 unseen months;
+# those that helped no more than a column of random numbers went out (weekday, month,
+# holiday, outages, SMF and direction of the last hours, rolling SMF averages...).
+# Accuracy on 5 later months stayed the same (67.4% against 67.7%).
 DIRECTION_FEATURE_COLS = [
-    # Calendar
     "hour_sin",
     "hour_cos",
-    "day_of_week",
-    "month",
-    "is_weekend",
-    "is_holiday",
 
-    # SMF lags / rolling — smf_try_lag_8h is the genuinely-fresh signal
-    # unlocked by the 2026-08-15 same-day ingestion fix (see
-    # mart_smf_lag_features.sql); lag_24h/168h are the always-safe fallback.
-    "smf_try_lag_8h",
-    "smf_try_lag_24h",
-    "smf_try_lag_168h",
-    "smf_rolling_avg_24h",
-    "smf_rolling_max_24h",
-    "smf_rolling_min_24h",
-    "smf_rolling_avg_168h",
-
-    # System direction persistence (8h-lag, one-hot)
-    "direction_lag8h_energy_deficit",
-    "direction_lag8h_energy_surplus",
-    "direction_lag8h_in_balance",
-
-    # direction_persistence_lag8h (2026-08-25) — how many consecutive hours the
-    # direction_lag8h_* state above had already held. Added after a sustained
-    # ~16h+ deficit streak got badly under-predicted, then seeded-ablation-
-    # tested: helps the PRICE regressor (MAE/sMAPE/bias/MASE all improved) but
-    # actively HURTS the direction classifier specifically on long sustained
-    # streaks (17h+ bucket: 80.5%->73.2% accuracy — worse on the exact case it
-    # was meant to fix). Also worse as a price-only input (see
-    # PRICE_FEATURE_COLS below), so it is no longer computed. See
-    # memory/smf_model_quality.md for the full ablation.
-
-    # PTF for the target hour — safe, known a day ahead of SMF settlement.
+    # Day-ahead: price, load forecast, and how much of the available capacity it needs
     "ptf_try",
-
-    # Demand / load / RES forecasts (day-ahead-known)
     "forecasted_load_mwh",
-    "forecasted_res_mwh",
-    "forecasted_residual_load_mwh",
     "capacity_utilization_ratio",
 
-    # DGP cross-market signals — confirmed G+1 official lag (EPİAŞ Kurul Kararı
-    # 10711, row 3), so 24h is the freshest safe version, same as PTF's model.
+    # Same hour last week / the last settled day
+    "smf_try_lag_168h",
     "arb_score_lag24",
     "yal_lag24",
     "yat_lag24",
     "net_dgp_lag24",
 
-    # gip_gop_spread_lag24 (2026-08-24): wired into mart_smf_forward_features.sql
-    # (mirrors arb_score_lag24/yal_lag24/yat_lag24's cross_lag join, already
-    # forward-safe) but deliberately NOT added here — a fresh retrain with it
-    # included came back worse on every held-out metric (accuracy 0.723->0.716,
-    # price MASE 0.771->0.803, bias -16->-187 TL/MWh) than the same run without
-    # it. Optuna has no fixed seed here so single-run search noise is a real
-    # confound and this isn't necessarily a genuine negative signal — but until
-    # a proper multi-run ablation says otherwise, leave it out of training. The
-    # column stays available in the Gold mart for that ablation.
-
-    # Capacity lost to outages already under way 5h before the hour
-    "known_outage_mw",
-
-    # What the market shows 2 hours before delivery (mart_smf_market_signals):
-    # intraday price against PTF, the last settled SMF-PTF gap, and how far
-    # consumption is running from the load forecast.
+    # Known 2 hours before delivery, see mart_smf_market_signals.
+    # Intraday (GİP) price of this hour and of the hour before, against PTF:
     "gip_ptf_gap",
-    "smf_ptf_gap_last",
-    "smf_ptf_gap_24h",
+    "gip_last_gap",
+    "gip_momentum",
+    "gip_price_sd",
+    "gip_prev_hour_gap",
+    # consumption minus forecast:
     "load_surprise_last",
     "load_surprise_24h",
+    # generation minus plan:
+    "supply_gap_total",
+    "supply_gap_24h",
+    "supply_gap_wind",
+    "supply_gap_river",
+    "supply_gap_dam",
+    "supply_gap_gas",
+    "supply_gap_solar_vs_yesterday",
 ]
 
 # Fixed class order for the direction classifier — must match the label

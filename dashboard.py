@@ -160,11 +160,11 @@ def load_shap_importance(table: str) -> pd.DataFrame:
 
 def direction_hit_rate(df: pd.DataFrame) -> np.ndarray:
     """How often a direction forecast with these probabilities really comes true.
-    The model's own percentage is too high: at "85%" it was right 77% of the time.
-    Measured on 10,800 unseen forecasts made 2-12h ahead, Aug-Dec 2026.
+    The model's own percentage is too high: at "75%" it was right 70% of the time.
+    Measured on 3,600 unseen hours, each forecast 2-12h ahead, Aug-Dec 2026.
     shortcut: fixed table, measure again when the model's inputs or type change."""
     raw = df[["proba_energy_deficit", "proba_energy_surplus", "proba_in_balance"]].astype(float).max(axis=1)
-    hit = np.interp(raw, [0.45, 0.55, 0.65, 0.75, 0.85, 0.93], [0.50, 0.53, 0.60, 0.69, 0.77, 0.91])
+    hit = np.interp(raw, [0.48, 0.55, 0.65, 0.75, 0.85, 0.92], [0.45, 0.52, 0.59, 0.70, 0.81, 0.91])
     return np.where(df["predicted_direction"] == "IN_BALANCE", 0.17, np.where(raw.isna(), np.nan, hit))
 
 # NOT persist="disk": Streamlit silently ignores ttl for persisted caches (logs
@@ -1544,7 +1544,7 @@ elif page == "🔋 SMF Tahmin & ML":
         st.caption(
             "Güven = bu kadar emin olunan geçmiş tahminlerin gerçekte tutma oranı. "
             "Soluk çubuklar 2 saatten uzak saatlerdir ve düşük güvenilirliktedir: yön tahmini 2 saat önce ortalama "
-            "%63, 6–12 saat önce %57 tutuyor (basit kural: %56)."
+            "%67, 6–12 saat önce %62 tutuyor (dünün aynı saatindeki yön: %56)."
         )
 
     # ── BACKTESTING ───────────────────────────────────────────────────────────

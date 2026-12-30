@@ -25,9 +25,10 @@ from config import LAKE_ROOT, bronze_frame, write_bronze
 
 logger = logging.getLogger("SilverLookbackFix")
 
-# idm_transactions/consumption: if the laptop is off in the evening, no later run asks for those hours again.
+# idm_transactions/consumption/generation/dpp: if the laptop is off in the evening, no later run asks for those hours again.
 LOOKBACK_SOURCES = {"smf": "get_smf", "system_direction": "get_system_direction", "outages": "get_outages",
-                    "idm_transactions": "get_idm_transaction_history", "consumption": "get_realtime_consumption"}
+                    "idm_transactions": "get_idm_transaction_history", "consumption": "get_realtime_consumption",
+                    "generation": "get_realtime_generation", "dpp": "get_dpp"}
 
 
 def fix_partition(client, source: str, date_str: str) -> int:

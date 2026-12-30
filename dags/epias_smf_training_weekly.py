@@ -2,8 +2,8 @@
 epias_smf_training_weekly.py — Weekly SMF Direction Model Retraining
 =============================================================================
 Mirrors epias_ptf_training_weekly.py's structure and rationale exactly — see
-that file's docstring. smf_trainer.py is the same weekly-cadence, ~10-30+
-minute full retrain of the direction classifier.
+that file's docstring. smf_trainer.py is the same weekly-cadence,
+about one minute full retrain of the direction classifier.
 
 Offset one hour after epias_ptf_training_weekly (03:00 UTC) to avoid resource
 contention between the two weekly training jobs.

@@ -164,7 +164,7 @@ EPIAS_SOURCES: dict[str, tuple[str, str, bool, bool, bool]] = {
 SMF_HOURLY_SOURCES: frozenset = frozenset({
     "smf", "system_direction", "pricing", "interim_mcp", "load_estimation",
     "res_forecast", "aic", "outages", "order_up", "order_down", "imbalance",
-    "idm_transactions", "consumption",
+    "idm_transactions", "consumption", "generation", "dpp",
 })
 
 # dbt selection for the hourly run: the SMF marts and everything upstream of them.
@@ -177,7 +177,7 @@ SMF_DBT_SELECT: list[str] = [
 # hourly run skips them; the daily full build refreshes them. Recompute if
 # SMF_HOURLY_SOURCES or the SMF marts' inputs change.
 SMF_DBT_EXCLUDE_DAILY_ONLY: list[str] = [
-    "stg_dam_clearing", "stg_fx_rates", "stg_generation", "stg_weather",
+    "stg_dam_clearing", "stg_fx_rates", "stg_weather",
 ]
 
 # Models excluded from dbt runs while their Silver backfill is incomplete.

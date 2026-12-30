@@ -129,6 +129,8 @@ LOOKAHEAD_DAYS: Dict[str, int] = {
     # this the SMF forecast for 02:00-07:00 would miss that day's first hours.
     "get_idm_transaction_history":     1,
     "get_realtime_consumption":        1,
+    "get_realtime_generation":         1,
+    "get_dpp":                         1,
 }
 
 NO_DATE_METHODS: frozenset = frozenset({
@@ -274,7 +276,7 @@ default_args = {
 # (dag_id, schedule, sources, is_daily). Same build code for both; see the
 # SMF_HOURLY_SOURCES note in epias_sources.py for the split.
 _PIPELINES = [
-    ("epias_medallion_pipeline_v3", "0 * * * *",  lambda k: k in SMF_HOURLY_SOURCES,     False),
+    ("epias_medallion_pipeline_v3", "10 * * * *", lambda k: k in SMF_HOURLY_SOURCES,     False),
     ("epias_daily_pipeline",        "30 3 * * *", lambda k: k not in SMF_HOURLY_SOURCES, True),
 ]
 
@@ -290,7 +292,8 @@ for _dag_id, _schedule, _wanted, _is_daily in _PIPELINES:
     # reflects the growing day. Made viable by ADR-0003's batch consolidation
     # (~4 min Silver layer instead of ~40 min) fitting well inside the hour.
     # Daily (2026-12-20): 03:30 UTC, so ds = yesterday (a complete day) and the
-    # run stays clear of the hourly DAG's :00 run.
+    # run stays clear of the hourly DAG's :10 run, which waits for EPİAŞ to publish
+    # the last hour's GİP trades (one batch, a few minutes past the hour).
     schedule_interval=_schedule,
     catchup=False,
     max_active_runs=1,

@@ -3,7 +3,7 @@ smf_trainer.py — SMF Training Job (system direction classifier)
 ================================================================
 Cadence : Weekly via Airflow — task_id: train_smf_model
 Purpose : Full retraining on all historical data. Saves model artifact to LAKE_ROOT/models.
-Runtime : 30-45 minutes on the laptop, almost all of it the Optuna search.
+Runtime : about a minute on the laptop.
 
 CatBoost predicts system_direction. SMF itself has no model: smf_inference.py uses
 the GİP price, or PTF before GİP trades. An XGBoost price model was removed on
@@ -28,13 +28,6 @@ from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import log_loss, accuracy_score
 from sklearn.model_selection import TimeSeriesSplit
 
-try:
-    import optuna
-    optuna.logging.set_verbosity(optuna.logging.WARNING)
-    _OPTUNA_AVAILABLE = True
-except ImportError:
-    _OPTUNA_AVAILABLE = False
-
 from config import MODEL_DIR, db
 from smf_features import (
     build_smf_features, DIRECTION_FEATURE_COLS, DIRECTION_CLASSES,
@@ -48,8 +41,6 @@ logger = logging.getLogger("SMFTrainer")
 
 MODEL_PATH                = MODEL_DIR / "smf_xgb_model.joblib"   # read by smf_inference.py
 DIRECTION_IMPORTANCE_PATH = MODEL_DIR / "smf_direction_importance.csv"
-
-OPTUNA_N_TRIALS = 20
 
 # Stage 1 architecture switch (2026-08-25, ADR-09 —
 # plans/09-smf-forecaster-validation-methodology.md). "plain" is the deployed,
@@ -66,15 +57,6 @@ OPTUNA_N_TRIALS = 20
 # would silently start deploying an unvalidated architecture change on the
 # next scheduled retrain. See memory/smf_model_quality.md for the full history.
 DIRECTION_ARCHITECTURE = "plain"  # "plain" | "blend" | "ordinal"
-
-# 2026-08-25: optuna.create_study() previously had no fixed sampler seed, so
-# back-to-back runs on IDENTICAL data/features produced meaningfully different
-# hyperparameters purely from TPE search-trajectory randomness (observed: price
-# regressor bias swung -16 -> -187 -> -75 TL/MWh across 3 same-day runs, two of
-# them on the exact same feature set — see memory/smf_model_quality.md). Fixing
-# this seed is what makes single-run before/after feature comparisons on this
-# trainer trustworthy at all.
-OPTUNA_SEED = 42
 
 # Same half-life as ptf_trainer.py — see that file's docstring for the
 # 2026-08-02 backtest rationale (90 days balances regime adaptation against
@@ -149,11 +131,13 @@ def _to_float(df_slice: pd.DataFrame) -> pd.DataFrame:
 
 # ── STAGE 1: DIRECTION CLASSIFIER ─────────────────────────────────────────────
 
+# Fixed since 2026-12-30: a 20-minute Optuna search each week scored 66.2% on four unseen
+# months, these settings 66.4% with better probabilities. Chosen on five older months.
 _DEFAULT_CLF_PARAMS = {
-    "iterations":          600,
-    "learning_rate":       0.05,
-    "depth":               5,
-    "l2_leaf_reg":         3.0,
+    "iterations":          500,
+    "learning_rate":       0.02,
+    "depth":               6,
+    "l2_leaf_reg":         8.0,
     "bagging_temperature": 0.5,
     "random_strength":     0.5,
 }
@@ -164,43 +148,11 @@ def _catboost_classifier(params: dict, n_classes: int) -> CatBoostClassifier:
         **params,
         loss_function="MultiClass",
         classes_count=n_classes,
-        auto_class_weights="Balanced",
+        # No class balancing: it cost about 2 points of accuracy to chase the 5% of
+        # hours that are in balance, and made the probabilities too high.
         random_state=42,
         verbose=False,
     )
-
-
-def _optimise_classifier_hyperparams(X: pd.DataFrame, y: np.ndarray,
-                                      sample_weight: pd.Series,
-                                      n_trials: int = OPTUNA_N_TRIALS) -> dict:
-    """Optuna time-series CV for the direction classifier — same TimeSeriesSplit
-    discipline as ptf_trainer.py's regressor search, objective = mean log-loss."""
-    tscv = TimeSeriesSplit(n_splits=3)
-    X_f = _to_float(X)
-    n_classes = len(DIRECTION_CLASSES)
-
-    def objective(trial):
-        params = {
-            "iterations":          trial.suggest_int("iterations", 200, 1000),
-            "depth":               trial.suggest_int("depth", 3, 8),
-            "learning_rate":       trial.suggest_float("learning_rate", 0.01, 0.2, log=True),
-            "l2_leaf_reg":         trial.suggest_float("l2_leaf_reg", 1.0, 10.0),
-            "bagging_temperature": trial.suggest_float("bagging_temperature", 0.0, 1.0),
-            "random_strength":     trial.suggest_float("random_strength", 0.0, 2.0),
-        }
-        scores = []
-        for tr_idx, val_idx in tscv.split(X_f):
-            m = _catboost_classifier(params, n_classes)
-            m.fit(X_f.iloc[tr_idx], y[tr_idx], sample_weight=sample_weight.iloc[tr_idx])
-            proba = m.predict_proba(X_f.iloc[val_idx])
-            scores.append(log_loss(y[val_idx], proba, labels=list(range(n_classes))))
-        return float(np.mean(scores))
-
-    study = optuna.create_study(direction="minimize", sampler=optuna.samplers.TPESampler(seed=OPTUNA_SEED))
-    study.optimize(objective, n_trials=n_trials, show_progress_bar=False)
-    logger.info(f"Optuna best log-loss (CV, direction): {study.best_value:.4f} | "
-                f"params: {study.best_params}")
-    return study.best_params
 
 
 def _generate_oof_direction_probabilities(X: pd.DataFrame, y: np.ndarray,
@@ -231,7 +183,7 @@ def _generate_oof_direction_probabilities(X: pd.DataFrame, y: np.ndarray,
 # CatBoost and Random Forest make genuinely different mistakes on this problem
 # — CatBoost wins accuracy/F1, RF wins macro AUC by ~4pt — rather than RF being
 # a strictly worse CatBoost. These are the same params that comparison used, no
-# separate Optuna search for RF (keeps this a blend of two independently-good
+# separate settings search for RF (keeps this a blend of two independently-good
 # models, not a second full hyperparameter-tuning pass).
 _DEFAULT_RF_PARAMS = dict(
     n_estimators=300, max_depth=10, min_samples_leaf=5,
@@ -308,7 +260,7 @@ def _select_blend_alpha(cb_oof: pd.DataFrame, rf_oof: pd.DataFrame, y: np.ndarra
 # ── STAGE 1C: ORDINAL (2 cumulative binary classifiers, blended with CatBoost
 # multiclass — 2026-08-25, ADR-09 Action Item 3) ──────────────────────────────
 # See OrdinalDirectionClassifier's docstring in smf_features.py for the full
-# rationale. Reuses the SAME Optuna-tuned hyperparameters as the multiclass
+# rationale. Reuses the SAME hyperparameters as the multiclass
 # classifier (loss_function swapped to Logloss, classes_count dropped) rather
 # than running a separate search per binary sub-model — keeps this a
 # comparable-cost alternative architecture, not a second full tuning pass.
@@ -346,13 +298,6 @@ def train_direction_classifier(df: pd.DataFrame) -> tuple:
     logger.info(f"Direction — Train: {len(X_train):,} rows | Test (last 30d): {len(X_test):,} rows | "
                 f"Features: {len(features)} | Architecture: {DIRECTION_ARCHITECTURE}")
 
-    if _OPTUNA_AVAILABLE:
-        logger.info(f"Running Optuna ({OPTUNA_N_TRIALS} trials) for direction classifier...")
-        best_params = _optimise_classifier_hyperparams(X_train, y_train, w_train)
-    else:
-        logger.warning("Optuna not installed — using default classifier hyperparameters.")
-        best_params = dict(_DEFAULT_CLF_PARAMS)
-
     n_classes = len(DIRECTION_CLASSES)
     alpha = None
 
@@ -362,19 +307,19 @@ def train_direction_classifier(df: pd.DataFrame) -> tuple:
         y_ge_balance = (y_rank_train >= 1).astype(int)
         y_ge_surplus = (y_rank_train >= 2).astype(int)
 
-        m_bal = _ordinal_binary_classifier(best_params)
+        m_bal = _ordinal_binary_classifier(_DEFAULT_CLF_PARAMS)
         m_bal.fit(_to_float(X_train), y_ge_balance, sample_weight=w_train)
-        m_sur = _ordinal_binary_classifier(best_params)
+        m_sur = _ordinal_binary_classifier(_DEFAULT_CLF_PARAMS)
         m_sur.fit(_to_float(X_train), y_ge_surplus, sample_weight=w_train)
 
         final_model = OrdinalDirectionClassifier(m_bal, m_sur, DIRECTION_CLASSES)
         imp_model = m_bal  # P(not deficit) importances — the primary threshold
     else:
-        cb_final = _catboost_classifier(best_params, n_classes)
+        cb_final = _catboost_classifier(_DEFAULT_CLF_PARAMS, n_classes)
         cb_final.fit(_to_float(X_train), y_train, sample_weight=w_train)
 
         if DIRECTION_ARCHITECTURE == "blend":
-            cb_oof = _generate_oof_direction_probabilities(X_train, y_train, w_train, best_params)
+            cb_oof = _generate_oof_direction_probabilities(X_train, y_train, w_train, _DEFAULT_CLF_PARAMS)
             rf_oof = _generate_oof_rf_probabilities(X_train, y_train, w_train)
             alpha, _ = _select_blend_alpha(cb_oof, rf_oof, y_train, X_train.index)
 

@@ -1,5 +1,5 @@
--- At T-2h the newest published SMF is hour T-8, the newest consumption hour T-4 and
--- the newest complete GİP trade hour T-4.
+-- At T-2h the newest published SMF is hour T-8, the newest consumption and
+-- generation hour T-5 and the newest complete GİP trade hour T-3.
 WITH smf AS (
   SELECT s.date + TO_HOURS(s.hour) AS ts, s.smf_try - p.ptf_try AS gap
   FROM {{ ref('stg_smf') }} AS s
@@ -9,21 +9,31 @@ WITH smf AS (
   FROM {{ ref('stg_load_vs_actual') }} AS c
   JOIN {{ ref('stg_load_estimation') }} AS l USING (date, hour)
   WHERE c.actual_consumption > 0
+), supply AS (
+  SELECT g.date + TO_HOURS(g.hour) AS ts, g.wind_generation_mwh - d.wind_mwh AS wind
+  FROM {{ ref('stg_generation') }} AS g
+  JOIN {{ ref('stg_dpp') }} AS d USING (date, hour)
 ), gip AS (
   SELECT date, hour, SUM(price_try * quantity_mwh) / SUM(quantity_mwh) AS vwap
   FROM {{ ref('stg_idm_transactions') }}
   WHERE
     NOT is_multi_hour_block
-    AND DATE_DIFF('hour', trade_date + TO_HOURS(trade_hour), date + TO_HOURS(hour)) >= 4
+    AND DATE_DIFF('hour', trade_date + TO_HOURS(trade_hour), date + TO_HOURS(hour)) >= 3
   GROUP BY date, hour
 )
 SELECT m.date, m.hour
 FROM {{ ref('mart_smf_market_signals') }} AS m
 JOIN smf ON smf.ts = m.date + TO_HOURS(m.hour) - INTERVAL '8' HOUR
-JOIN cons ON cons.ts = m.date + TO_HOURS(m.hour) - INTERVAL '4' HOUR
+JOIN cons ON cons.ts = m.date + TO_HOURS(m.hour) - INTERVAL '5' HOUR
 WHERE
   ABS(m.smf_ptf_gap_last - smf.gap) > 0.01
   OR ABS(m.load_surprise_last - cons.surprise) > 0.01
+UNION ALL
+SELECT m.date, m.hour
+FROM {{ ref('mart_smf_market_signals') }} AS m
+JOIN supply ON supply.ts = m.date + TO_HOURS(m.hour) - INTERVAL '5' HOUR
+WHERE
+  ABS(m.supply_gap_wind - supply.wind) > 0.01
 UNION ALL
 SELECT m.date, m.hour
 FROM {{ ref('mart_smf_market_signals') }} AS m

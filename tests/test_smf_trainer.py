@@ -12,7 +12,6 @@ import smf_trainer as T  # noqa: E402
 
 def test_saved_model_learns_from_the_test_month_and_price_is_the_gip_rule(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)  # CatBoost writes catboost_info/ to the working folder
-    monkeypatch.setattr(T, "_OPTUNA_AVAILABLE", False)
     monkeypatch.setitem(T._DEFAULT_CLF_PARAMS, "iterations", 3)
     fits = []
 
