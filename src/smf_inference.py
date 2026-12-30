@@ -73,6 +73,8 @@ FORWARD_SNAPSHOT_LEAD_HOURS = 2
 # it held 78-82% of the hours in four others.
 PRICE_MODEL_MAX_LEAD_HOURS = 12
 RANGE_TAIL_BY_LEAD = ([2, 4, 6, 12], [0.10, 0.08, 0.065, 0.05])
+# "If surplus" needs no widening: it holds 85-92% as it is, "if deficit" 78-86% with the tails above.
+SURPLUS_TAIL = 0.10
 
 # Same lookback as ptf_inference.py — 168 (rolling window) + a day's margin.
 LOOKBACK_HOURS = 204
@@ -229,10 +231,11 @@ def build_forward_inference_features(df: pd.DataFrame, direction_features: list)
 
 
 def _predict(artifact: dict, X: pd.DataFrame, lead_hours) -> pd.DataFrame:
-    """Direction, its probabilities, SMF and its 80% range. Beyond PRICE_MODEL_MAX_LEAD_HOURS
-    SMF = the GİP price, or PTF where GİP has not traded yet (the missing gap arrives here
-    as 0), without a range. gip_rule_smf keeps that rule for every hour, as the benchmark
-    and for the trading signal."""
+    """Direction, its probabilities, SMF and its 80% range. deficit_* and surplus_* are the
+    range if that direction comes true; they never cross PTF. Beyond PRICE_MODEL_MAX_LEAD_HOURS
+    there is no range and SMF = the GİP price, or PTF where GİP has not traded yet (the missing
+    gap arrives here as 0). gip_rule_smf keeps that rule for every hour, as the benchmark and
+    for the trading signal."""
     proba = artifact["direction_model"].predict_proba(X)
     result = pd.DataFrame(proba, index=X.index, columns=_PROBA_COLS)
     result["predicted_direction"] = [artifact["direction_classes"][i] for i in proba.argmax(axis=1)]
@@ -240,17 +243,24 @@ def _predict(artifact: dict, X: pd.DataFrame, lead_hours) -> pd.DataFrame:
 
     lead_hours = np.broadcast_to(lead_hours, len(X))
     tail = np.interp(lead_hours, *RANGE_TAIL_BY_LEAD)
-    gaps = artifact["price_model"].quantiles(X, proba, np.column_stack([tail, np.full(len(X), 0.5), 1 - tail]))
+    levels = np.column_stack([tail, 1 - tail, np.full(len(X), 0.5)])
+    surplus_levels = np.tile([SURPLUS_TAIL, 1 - SURPLUS_TAIL], (len(X), 1))
+    deficit, surplus, _ = np.eye(3)  # DIRECTION_CLASSES order
+    gaps = np.hstack([artifact["price_model"].quantiles(X, chances, lv) for chances, lv in (
+        (proba, levels),
+        (np.tile(deficit, (len(X), 1)), levels[:, :2]),
+        (np.tile(surplus, (len(X), 1)), surplus_levels))])
     prices = np.clip(gaps + X[["ptf_try"]].to_numpy(), 0, PRICE_CAP)
-    near = lead_hours <= PRICE_MODEL_MAX_LEAD_HOURS
-    result["smf_low"], result["smf_high"] = np.where(near, prices[:, 0], np.nan), np.where(near, prices[:, 2], np.nan)
-    result["predicted_smf"] = np.where(near, prices[:, 1], result["gip_rule_smf"])
+    prices[lead_hours > PRICE_MODEL_MAX_LEAD_HOURS] = np.nan
+    result[["smf_low", "smf_high", "predicted_smf", "deficit_low", "deficit_high", "surplus_low", "surplus_high"]] = prices
+    result["predicted_smf"] = result["predicted_smf"].fillna(result["gip_rule_smf"])
     return result
 
 
 # ── PREDICTION WRITER ─────────────────────────────────────────────────────────
 
-_PRICE_COLS = ["smf_low", "smf_high", "gip_rule_smf"]  # added 2026-12-30, NULL in older rows
+# Added 2026-12-30, NULL in older rows.
+_PRICE_COLS = ["smf_low", "smf_high", "gip_rule_smf", "deficit_low", "deficit_high", "surplus_low", "surplus_high"]
 
 
 def prepare_tables() -> None:
@@ -312,9 +322,7 @@ def write_prediction(predicted_date: pd.Timestamp, row: pd.Series,
         WHEN MATCHED THEN
             UPDATE SET
                 predicted_smf        = S.predicted_smf,
-                smf_low              = S.smf_low,
-                smf_high             = S.smf_high,
-                gip_rule_smf         = S.gip_rule_smf,
+                {", ".join(f"{c} = S.{c}" for c in _PRICE_COLS)},
                 predicted_direction  = S.predicted_direction,
                 proba_energy_deficit = S.proba_energy_deficit,
                 proba_energy_surplus = S.proba_energy_surplus,
@@ -323,10 +331,10 @@ def write_prediction(predicted_date: pd.Timestamp, row: pd.Series,
         WHEN NOT MATCHED THEN
             INSERT (predicted_date, hour, predicted_smf, predicted_direction,
                     proba_energy_deficit, proba_energy_surplus, proba_in_balance, predicted_at,
-                    smf_low, smf_high, gip_rule_smf)
+                    {", ".join(_PRICE_COLS)})
             VALUES (S.predicted_date, S.hour, S.predicted_smf, S.predicted_direction,
                     S.proba_energy_deficit, S.proba_energy_surplus, S.proba_in_balance, S.predicted_at,
-                    S.smf_low, S.smf_high, S.gip_rule_smf)
+                    {", ".join(f"S.{c}" for c in _PRICE_COLS)})
     """
 
     with db() as con:
@@ -387,11 +395,12 @@ def write_fixed_horizon_snapshot(predicted_date: pd.Timestamp, row: pd.Series,
         WHEN NOT MATCHED THEN
             INSERT (predicted_date, hour, predicted_smf, predicted_direction,
                     proba_energy_deficit, proba_energy_surplus, proba_in_balance,
-                    lead_hours_at_snapshot, snapshotted_at, smf_low, smf_high, gip_rule_smf)
+                    lead_hours_at_snapshot, snapshotted_at,
+                    {", ".join(_PRICE_COLS)})
             VALUES (S.predicted_date, S.hour, S.predicted_smf, S.predicted_direction,
                     S.proba_energy_deficit, S.proba_energy_surplus, S.proba_in_balance,
                     S.lead_hours_at_snapshot, S.snapshotted_at,
-                    S.smf_low, S.smf_high, S.gip_rule_smf)
+                    {", ".join(f"S.{c}" for c in _PRICE_COLS)})
     """
     with db() as con:
         inserted = con.execute(merge_sql).fetchone()[0]

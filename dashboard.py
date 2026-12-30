@@ -1269,7 +1269,7 @@ elif page == "🔋 SMF Tahmin & ML":
     <div class='page-header'>
         <span class='badge'>ML</span>
         <h1>SMF Tahmini — Sistem Yönü + Fiyat</h1>
-        <p>Yön: CatBoost modeli · Fiyat: 12 saate kadar model ve %80 aralık, sonrası GİP fiyatı · backtesting, 8h/24h/168h lag korelasyonları ve feature importance</p>
+        <p>Yön: CatBoost modeli · Fiyat: 12 saate kadar model ve yöne göre aralık, sonrası GİP fiyatı · backtesting, 8h/24h/168h lag korelasyonları ve feature importance</p>
     </div>""", unsafe_allow_html=True)
 
     df_lag = query(f"""
@@ -1285,7 +1285,8 @@ elif page == "🔋 SMF Tahmin & ML":
     # where the price is already settled, purely to measure accuracy against
     # ground truth. It can never contain a genuinely future prediction.
     df_pred = query(f"""
-        SELECT predicted_date, hour, predicted_smf, smf_low, smf_high, gip_rule_smf, predicted_direction,
+        SELECT predicted_date, hour, predicted_smf, smf_low, smf_high, gip_rule_smf,
+               deficit_low, deficit_high, surplus_low, surplus_high, predicted_direction,
                proba_energy_deficit, proba_energy_surplus, proba_in_balance
         FROM {tbl('gold_smf_predictions')}
         WHERE predicted_date >= CURRENT_DATE - INTERVAL 90 DAY
@@ -1372,8 +1373,10 @@ elif page == "🔋 SMF Tahmin & ML":
             -- value instead of dropping it — that's the actual point of a
             -- forecast-vs-actual comparison.
             COALESCE(sn.snapshot_value, lv.live_value) AS predicted_value,
-            CASE WHEN sn.snapshot_value IS NOT NULL THEN sn.smf_low ELSE lv.smf_low END AS smf_low,
-            CASE WHEN sn.snapshot_value IS NOT NULL THEN sn.smf_high ELSE lv.smf_high END AS smf_high,
+            CASE WHEN sn.snapshot_value IS NOT NULL THEN sn.deficit_low ELSE lv.deficit_low END AS deficit_low,
+            CASE WHEN sn.snapshot_value IS NOT NULL THEN sn.deficit_high ELSE lv.deficit_high END AS deficit_high,
+            CASE WHEN sn.snapshot_value IS NOT NULL THEN sn.surplus_low ELSE lv.surplus_low END AS surplus_low,
+            CASE WHEN sn.snapshot_value IS NOT NULL THEN sn.surplus_high ELSE lv.surplus_high END AS surplus_high,
             COALESCE(sn.predicted_direction, lv.predicted_direction) AS predicted_direction,
             COALESCE(sn.proba_energy_deficit, lv.proba_energy_deficit) AS proba_energy_deficit,
             COALESCE(sn.proba_energy_surplus, lv.proba_energy_surplus) AS proba_energy_surplus,
@@ -1489,11 +1492,20 @@ elif page == "🔋 SMF Tahmin & ML":
                 hovertemplate="%{x|%d %b %H:%M}<br>%{y:,.0f} TL/MWh<extra></extra>",
             ))
         if not df_pred_line.empty:
-            for _col, _fill in [("smf_high", None), ("smf_low", "tonexty")]:
+            # Shaded: the range of the predicted direction. The hover text shows both.
+            for _side, _fill in [("high", None), ("low", "tonexty")]:
+                _band = np.select([df_pred_line["predicted_direction"] == "ENERGY_DEFICIT",
+                                   df_pred_line["predicted_direction"] == "ENERGY_SURPLUS"],
+                                  [df_pred_line[f"deficit_{_side}"], df_pred_line[f"surplus_{_side}"]], np.nan)
                 fig_fwd.add_trace(go.Scatter(
-                    x=df_pred_line["datetime"], y=df_pred_line[_col], mode="lines", line=dict(width=0),
-                    fill=_fill, fillcolor="rgba(255,107,53,0.15)", name="%80 aralık", showlegend=_fill is not None,
-                    hovertemplate=("Üst" if _fill is None else "Alt") + " sınır: %{y:,.0f} TL/MWh<extra></extra>"))
+                    x=df_pred_line["datetime"], y=_band, mode="lines", line=dict(width=0), hoverinfo="skip",
+                    fill=_fill, fillcolor="rgba(255,107,53,0.15)", name="Tahmin edilen yönün aralığı",
+                    showlegend=_fill is not None))
+            _scenarios = [
+                "" if pd.isna(r.deficit_low) else
+                f"<br>Açık çıkarsa (%{r.proba_energy_deficit*100:.0f}): {r.deficit_low:,.0f}–{r.deficit_high:,.0f}"
+                f"<br>Fazla çıkarsa (%{r.proba_energy_surplus*100:.0f}): {r.surplus_low:,.0f}–{r.surplus_high:,.0f}"
+                for r in df_pred_line.itertuples()]
             # One continuous predicted line across the whole window — sourced
             # from the frozen next-hour snapshot where it exists (can't change
             # anymore), the live forward table otherwise (still updates run
@@ -1512,7 +1524,7 @@ elif page == "🔋 SMF Tahmin & ML":
                     symbol=["circle" if s == "snapshot" else "diamond-open"
                             for s in df_pred_line["predicted_source"]],
                 ),
-                customdata=_source_label,
+                customdata=_source_label + _scenarios,
                 hovertemplate="%{x|%d %b %H:%M}<br>Tahmin: %{y:,.0f} TL/MWh<br>%{customdata}<extra></extra>",
             ))
         dark(fig_fwd, height=380,
@@ -1539,7 +1551,9 @@ elif page == "🔋 SMF Tahmin & ML":
             f"🔵 {len(df_real_line)} saat gerçekleşen SMF — tahmin değil. "
             f"🟠 {len(df_pred_frozen)} saat sabit tahmin (sonraki 2 saat ya da daha önce geçmiş, artık değişmez). "
             f"🟡 {len(df_pred_live)} saat canlı tahmin (2+ saat sonrası, henüz değişebilir). "
-            "Gölgeli alan %80 aralıktır: gerçek SMF'nin on saatin sekizinde içinde kalması beklenir. "
+            "Gölgeli alan, tahmin edilen yön doğru çıkarsa SMF'nin beklenen aralığıdır: açıkta PTF'nin altına inmez, "
+            "fazlada üstüne çıkmaz ve on saatin yaklaşık sekizinde tutar. Yön yanlış çıkarsa SMF öbür aralığa düşer; "
+            "iki aralık da saatin üzerine gelince görünür. "
             "12 saatten uzak saatlerde tahmin GİP fiyatıdır (işlem yoksa PTF) ve aralık verilmez."
         )
 
@@ -1642,6 +1656,15 @@ elif page == "🔋 SMF Tahmin & ML":
                     f"{_err_rule:,.0f} TL. %80 aralık gerçekte "
                     f"%{_with_range['smf_try'].between(_with_range['smf_low'], _with_range['smf_high']).mean()*100:.0f} tuttu. "
                     "Daha eski satırlar GİP fiyatı kuralıyla üretildi.")
+            _scored = merged.dropna(subset=["deficit_low"])
+            _scored = _scored[_scored["system_direction"] != "IN_BALANCE"]
+            if not _scored.empty:
+                _deficit = _scored["system_direction"] == "ENERGY_DEFICIT"
+                _held = _scored["smf_try"].between(
+                    _scored["deficit_low"].where(_deficit, _scored["surplus_low"]) - 0.01,
+                    _scored["deficit_high"].where(_deficit, _scored["surplus_high"]) + 0.01)
+                st.caption(f"Yönü belli olan {len(_scored)} saatte, gerçekleşen yönün aralığı "
+                           f"%{_held.mean()*100:.0f} tuttu (beklenen: yaklaşık %80).")
 
             # ── Yön Sınıflandırıcı Metrikleri (Precision / Recall / F1 / AUC) ──
             # Macro-averaged (3 sınıfın eşit ağırlıklı ortalaması) — bir azınlık

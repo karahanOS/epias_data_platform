@@ -47,6 +47,9 @@ def test_saved_model_learns_from_the_test_month_and_prices_follow_the_lead(monke
     assert near["predicted_smf"].iloc[0] in (2500.0, 2000.0, 1300.0)
     assert near["smf_low"].iloc[:2].tolist() == [1300.0, 1300.0] and near["smf_high"].iloc[:2].tolist() == [2500.0, 2500.0]
     assert near["predicted_smf"].iloc[2] == 0.0 and near["smf_low"].isna().tolist() == [False, False, True]
+    ptf = X["ptf_try"].iloc[:2]
+    assert (near["deficit_low"].iloc[:2] >= ptf).all() and (near["surplus_high"].iloc[:2] <= ptf).all()
+    assert near[["deficit_low", "surplus_high"]].isna().all(axis=1).tolist() == [False, False, True]
     assert near["gip_rule_smf"].tolist() == out["predicted_smf"].tolist()
 
 
@@ -55,6 +58,7 @@ def test_new_price_columns_are_added_to_an_old_table_and_can_be_empty(monkeypatc
     con.execute(f"CREATE TABLE gold_smf_predictions ({I._PREDICTIONS_DDL})")
     monkeypatch.setattr(I, "db", lambda **_: contextlib.nullcontext(con))
     row = pd.Series({"predicted_smf": 2000.0, "smf_low": 1000.0, "smf_high": 3000.0, "gip_rule_smf": 2100.0,
+                     "deficit_low": 2000.0, "deficit_high": 3100.0, "surplus_low": 900.0, "surplus_high": 1999.0,
                      "predicted_direction": "IN_BALANCE", **dict.fromkeys(I._PROBA_COLS, 0.3)})
     ts = pd.Timestamp("2026-12-30 10:00")
     I.prepare_tables()
@@ -63,7 +67,8 @@ def test_new_price_columns_are_added_to_an_old_table_and_can_be_empty(monkeypatc
     assert con.execute("SELECT hour, predicted_smf, smf_low, smf_high, gip_rule_smf FROM gold_smf_predictions"
                        ).fetchall() == [(13, 2000.0, None, None, 2100.0)]
     I.write_fixed_horizon_snapshot(ts, row, 1.9)
-    assert con.execute("SELECT smf_low, gip_rule_smf FROM gold_smf_forward_snapshot").fetchall() == [(1000.0, 2100.0)]
+    assert con.execute(f"SELECT {', '.join(I._PRICE_COLS)} FROM gold_smf_forward_snapshot").fetchall() == [
+        (1000.0, 3000.0, 2100.0, 2000.0, 3100.0, 900.0, 1999.0)]
 
 
 def test_price_check_of_the_range():
