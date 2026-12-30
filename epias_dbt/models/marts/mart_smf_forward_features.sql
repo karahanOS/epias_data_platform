@@ -101,7 +101,9 @@ WITH targets AS (
   SELECT
     date,
     hour,
-    ptf_try
+    ptf_try,
+    ptf_try - LAG(ptf_try) OVER (ORDER BY date, hour) AS ptf_ramp,
+    LEAD(ptf_try) OVER (ORDER BY date, hour) - ptf_try AS ptf_ramp_next
   FROM {{ ref('mart_ptf_realized') }}
 ), smf_lag168 AS (
   SELECT
@@ -185,8 +187,10 @@ WITH targets AS (
     st.yat_delivered_mwh AS yat_lag24,
     st.net_dgp_mwh AS net_dgp_lag24,
     sg.gip_gop_spread_try AS gip_gop_spread_lag24,
-    ms.* EXCLUDE (date, hour),
+    ms.* EXCLUDE (date, hour, ptf_ramp, ptf_ramp_next),
     pt.ptf_try AS ptf_try,
+    pt.ptf_ramp,
+    pt.ptf_ramp_next,
     st.dgp_smf_try AS smf_try_lag_24h,
     sl168.smf_try AS smf_try_lag_168h,
     ls.frozen_smf_lag_8h AS raw_smf_try_lag_8h,
@@ -237,6 +241,10 @@ SELECT
   yat_lag24,
   net_dgp_lag24,
   gip_gop_spread_lag24,
+  ptf_ramp,
+  ptf_ramp_next,
+  load_ramp,
+  load_ramp_next,
   gip_ptf_gap,
   gip_last_gap,
   gip_momentum,

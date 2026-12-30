@@ -13,7 +13,9 @@ WITH targets AS (
   SELECT
     date,
     hour,
-    date + TO_HOURS(hour) AS ts
+    date + TO_HOURS(hour) AS ts,
+    forecasted_load_mwh - LAG(forecasted_load_mwh) OVER (ORDER BY date, hour) AS load_ramp,
+    LEAD(forecasted_load_mwh) OVER (ORDER BY date, hour) - forecasted_load_mwh AS load_ramp_next
   FROM {{ ref('stg_load_estimation') }}
 ), gip AS (
   SELECT
@@ -92,6 +94,12 @@ WITH targets AS (
 SELECT
   t.date,
   t.hour,
+  -- Change from the hour before and to the hour after, day-ahead price and load forecast.
+  -- The production plan is left out: it is still revised after it is published.
+  p.ptf_try - pp.ptf_try AS ptf_ramp,
+  pn.ptf_try - p.ptf_try AS ptf_ramp_next,
+  t.load_ramp,
+  t.load_ramp_next,
   g.gip_vwap_try - p.ptf_try AS gip_ptf_gap,
   COALESCE(g.gip_last_try, g.gip_vwap_try) - p.ptf_try AS gip_last_gap,
   COALESCE(g.gip_last_try, g.gip_vwap_try) - g.gip_vwap_try AS gip_momentum,
@@ -117,6 +125,8 @@ LEFT JOIN gip_prev AS gp
   ON gp.ts = t.ts
 LEFT JOIN {{ ref('mart_ptf_realized') }} AS pp
   ON pp.date + TO_HOURS(pp.hour) = t.ts - INTERVAL '1' HOUR
+LEFT JOIN {{ ref('mart_ptf_realized') }} AS pn
+  ON pn.date + TO_HOURS(pn.hour) = t.ts + INTERVAL '1' HOUR
 ASOF LEFT JOIN smf_gap AS sg
   ON t.ts - INTERVAL '8' HOUR >= sg.ts
 ASOF LEFT JOIN load_surprise AS ls

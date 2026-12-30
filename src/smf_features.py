@@ -52,6 +52,12 @@ DIRECTION_FEATURE_COLS = [
     "forecasted_load_mwh",
     "capacity_utilization_ratio",
 
+    # Change from the hour before and to the hour after (+0.8 points of accuracy 2h ahead)
+    "ptf_ramp",
+    "ptf_ramp_next",
+    "load_ramp",
+    "load_ramp_next",
+
     # Same hour last week / the last settled day
     "smf_try_lag_168h",
     "arb_score_lag24",

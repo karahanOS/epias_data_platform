@@ -164,8 +164,14 @@ def direction_hit_rate(df: pd.DataFrame) -> np.ndarray:
     Measured on 3,600 unseen hours, each forecast 2-12h ahead, Aug-Dec 2026.
     shortcut: fixed table, measure again when the model's inputs or type change."""
     raw = df[["proba_energy_deficit", "proba_energy_surplus", "proba_in_balance"]].astype(float).max(axis=1)
-    hit = np.interp(raw, [0.48, 0.55, 0.65, 0.75, 0.85, 0.92], [0.45, 0.51, 0.59, 0.69, 0.81, 0.92])
+    hit = np.interp(raw, [0.48, 0.55, 0.65, 0.75, 0.85, 0.92], [0.43, 0.51, 0.59, 0.69, 0.81, 0.93])
     return np.where(df["predicted_direction"] == "IN_BALANCE", 0.17, np.where(raw.isna(), np.nan, hit))
+
+def direction_label(df: pd.DataFrame) -> np.ndarray:
+    """Açık / Fazla, or Kararsız where such forecasts come true less than 60% of the time.
+    On unseen hours that is a third of the hours 2h ahead, and the rest are 77% right."""
+    return np.where(direction_hit_rate(df) < 0.60, "Kararsız", df["predicted_direction"].map(
+        {"ENERGY_DEFICIT": "Açık", "ENERGY_SURPLUS": "Fazla", "IN_BALANCE": "Dengede"}))
 
 # NOT persist="disk": Streamlit silently ignores ttl for persisted caches (logs
 # "Persistent cached functions currently don't support TTL"), so a disk-backed
@@ -1528,10 +1534,8 @@ elif page == "🔋 SMF Tahmin & ML":
 
     if not df_pred_line.empty:
         fig_dir = go.Figure()
-        for _code, _label, _color in [("ENERGY_DEFICIT", "Açık", "#ef4444"),
-                                      ("ENERGY_SURPLUS", "Fazla", "#22c55e"),
-                                      ("IN_BALANCE", "Dengede", "#94a3b8")]:
-            _d = df_pred_line[df_pred_line["predicted_direction"] == _code]
+        for _label, _color in [("Açık", "#ef4444"), ("Fazla", "#22c55e"), ("Kararsız", "#94a3b8")]:
+            _d = df_pred_line[direction_label(df_pred_line) == _label]
             _far = _d["predicted_source"] == "live"
             fig_dir.add_trace(go.Bar(
                 x=_d["datetime"], y=direction_hit_rate(_d) * 100, name=_label,
@@ -1542,9 +1546,9 @@ elif page == "🔋 SMF Tahmin & ML":
              yaxis=dict(title="Güven (%)", range=[0, 100], gridcolor="rgba(255,255,255,0.05)"))
         st.plotly_chart(fig_dir, use_container_width=True, key="smf_ml_direction")
         st.caption(
-            "Güven = bu kadar emin olunan geçmiş tahminlerin gerçekte tutma oranı. "
+            "Güven = bu kadar emin olunan geçmiş tahminlerin gerçekte tutma oranı; %60'ın altı Kararsız sayılır. "
             "Soluk çubuklar 2 saatten uzak saatlerdir ve düşük güvenilirliktedir: yön tahmini 2 saat önce ortalama "
-            "%67, 6–12 saat önce %62 tutuyor (dünün aynı saatindeki yön: %56)."
+            "%68, 6–12 saat önce %62 tutuyor (dünün aynı saatindeki yön: %56)."
         )
 
     # ── BACKTESTING ───────────────────────────────────────────────────────────
@@ -1947,11 +1951,9 @@ elif page == "💰 Trading Sinyalleri":
             df_live["gip_typical_try"] > df_live["ev_surplus_settle"], "GİP'te Sat", "SMF'de Bırak")
         df_live["confidence"] = direction_hit_rate(df_live)
 
-        _direction_labels_tr_live = {
-            "ENERGY_DEFICIT": "Açık", "ENERGY_SURPLUS": "Fazla", "IN_BALANCE": "Dengede"}
         df_disp = df_live.copy()
         df_disp["Saat"] = pd.to_datetime(df_disp["date"]).dt.strftime("%d %b") + " " + df_disp["hour"].astype(str) + ":00"
-        df_disp["Yön"] = df_disp["predicted_direction"].map(_direction_labels_tr_live)
+        df_disp["Yön"] = direction_label(df_disp)
         df_disp["Güven"] = (df_disp["confidence"] * 100).round(0).astype(int).astype(str) + "%"
         df_disp["PTF"] = df_disp["ptf_try"].round(0)
         df_disp["Tahmini SMF"] = df_disp["predicted_smf"].round(0)
