@@ -160,11 +160,11 @@ def load_shap_importance(table: str) -> pd.DataFrame:
 
 def direction_hit_rate(df: pd.DataFrame) -> np.ndarray:
     """How often a direction forecast with these probabilities really comes true.
-    The model's own percentage is too high: at "75%" it was right 70% of the time.
+    The model's own percentage is too high: at "75%" it was right 69% of the time.
     Measured on 3,600 unseen hours, each forecast 2-12h ahead, Aug-Dec 2026.
     shortcut: fixed table, measure again when the model's inputs or type change."""
     raw = df[["proba_energy_deficit", "proba_energy_surplus", "proba_in_balance"]].astype(float).max(axis=1)
-    hit = np.interp(raw, [0.48, 0.55, 0.65, 0.75, 0.85, 0.92], [0.45, 0.52, 0.59, 0.70, 0.81, 0.91])
+    hit = np.interp(raw, [0.48, 0.55, 0.65, 0.75, 0.85, 0.92], [0.45, 0.51, 0.59, 0.69, 0.81, 0.92])
     return np.where(df["predicted_direction"] == "IN_BALANCE", 0.17, np.where(raw.isna(), np.nan, hit))
 
 # NOT persist="disk": Streamlit silently ignores ttl for persisted caches (logs

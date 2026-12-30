@@ -58,10 +58,9 @@ DIRECTION_IMPORTANCE_PATH = MODEL_DIR / "smf_direction_importance.csv"
 # next scheduled retrain. See memory/smf_model_quality.md for the full history.
 DIRECTION_ARCHITECTURE = "plain"  # "plain" | "blend" | "ordinal"
 
-# Same half-life as ptf_trainer.py — see that file's docstring for the
-# 2026-08-02 backtest rationale (90 days balances regime adaptation against
-# still learning yearly seasonality from full history).
-RECENCY_HALFLIFE_DAYS = 90
+# How fast old hours lose weight. 365 instead of 90 days gave +0.8 points over ten unseen
+# 30-day periods of the live data (95% range +0.2 to +1.3); 730 days gave no more.
+RECENCY_HALFLIFE_DAYS = 365
 
 _PROBA_COLS = [f"pred_proba_{c.lower()}" for c in DIRECTION_CLASSES]
 
@@ -120,7 +119,7 @@ def engineer_features(df: pd.DataFrame) -> pd.DataFrame:
 
 def compute_recency_weights(index: pd.DatetimeIndex,
                              halflife_days: float = RECENCY_HALFLIFE_DAYS) -> pd.Series:
-    """Identical to ptf_trainer.py's — see that docstring."""
+    """Weight 1 for the newest hour, half of it every `halflife_days`."""
     age_days = (index.max() - index).total_seconds() / 86400
     return pd.Series(0.5 ** (age_days / halflife_days), index=index)
 
