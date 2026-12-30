@@ -71,6 +71,7 @@ def run(n_windows: int = N_WINDOWS_DEFAULT, label: str = "") -> pd.DataFrame:
             "dir_accuracy": round(direction_metrics["accuracy"], 4),
             "dir_naive": round(direction_metrics["naive_accuracy"], 4),
             "price_mae": round(price_metrics["mae"], 2),
+            "gip_mae": round(price_metrics["gip_mae"], 2),
             "price_smape": round(price_metrics["smape"] * 100, 2),
             "price_bias": round(price_metrics["bias"], 2),
             "price_mase": round(price_metrics["mase"], 4),

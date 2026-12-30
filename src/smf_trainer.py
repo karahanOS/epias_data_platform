@@ -435,6 +435,8 @@ def train_direction_classifier(df: pd.DataFrame) -> tuple:
     # Held-out accuracy vs. naive "same direction as T-24h" baseline.
     test_proba = final_model.predict_proba(_to_float(X_test))
     test_pred  = test_proba.argmax(axis=1)
+    # Stage 2 is tested on this same month, with probabilities from a model that never saw it.
+    oof_proba = pd.concat([oof_proba, pd.DataFrame(test_proba, index=X_test.index, columns=_PROBA_COLS)])
     acc = accuracy_score(y_test, test_pred)
 
     naive_lookup_ts = df.index[test_mask] - pd.Timedelta(hours=24)
@@ -464,6 +466,11 @@ def train_direction_classifier(df: pd.DataFrame) -> tuple:
         "col_name": features,
         "feature_importance_vals": imp_model.feature_importances_,
     }).sort_values("feature_importance_vals", ascending=False)
+
+    # Scored above; the saved model also learns from the test month.
+    # shortcut: only the deployed "plain" architecture is refit, add the others before switching to one.
+    if DIRECTION_ARCHITECTURE == "plain":
+        final_model.fit(_to_float(X), y, sample_weight=sample_weight)
 
     metrics = {
         "accuracy": acc, "naive_accuracy": naive_acc, "blend_alpha": alpha,
@@ -501,10 +508,9 @@ def train_price_regressor(df: pd.DataFrame, oof_proba: pd.DataFrame) -> tuple:
     features = PRICE_FEATURE_COLS
 
     split_date = covered.index.max() - pd.Timedelta(days=30)
-    X_train = _to_float(covered.loc[covered.index <  split_date, features])
-    y_train = (covered[target] - covered["ptf_try"])[covered.index < split_date]  # see smf_from_gap
-    X_test  = _to_float(covered.loc[covered.index >= split_date, features])
-    y_test  = covered.loc[covered.index >= split_date, target]
+    X, gap = _to_float(covered[features]), covered[target] - covered["ptf_try"]  # see smf_from_gap
+    X_train, y_train = X[X.index < split_date], gap[X.index < split_date]
+    X_test,  y_test  = X[X.index >= split_date], covered.loc[X.index >= split_date, target]
 
     sample_weight = compute_recency_weights(X_train.index)
 
@@ -530,18 +536,23 @@ def train_price_regressor(df: pd.DataFrame, oof_proba: pd.DataFrame) -> tuple:
     naive_pred = covered.loc[y_test.index, "smf_try_lag_24h"]
     naive_mae  = mean_absolute_error(y_test, naive_pred)
     mase = mae / naive_mae if naive_mae > 0 else float("nan")
+    # The harder benchmark: SMF = the GİP price already known at decision time.
+    gip_mae = mean_absolute_error(y_test, smf_from_gap(X_test["gip_ptf_gap"], X_test["ptf_try"]))
 
     logger.info(
         f"Price regressor — MAE: {mae:.2f} TL/MWh | sMAPE: {smape*100:.2f}% | "
-        f"Bias: {bias:+.2f} TL/MWh | MASE (vs T-24h naive): {mase:.3f}"
+        f"Bias: {bias:+.2f} TL/MWh | MASE (vs T-24h naive): {mase:.3f} | MAE of 'SMF = GİP price': {gip_mae:.2f}"
     )
+
+    # Scored above; the saved model also learns from the test month.
+    model.fit(X, gap, sample_weight=compute_recency_weights(X.index))
 
     imp_df = pd.DataFrame({
         "col_name": features,
         "feature_importance_vals": model.feature_importances_,
     }).sort_values("feature_importance_vals", ascending=False)
 
-    metrics = {"mae": mae, "smape": smape, "bias": bias, "mase": mase}
+    metrics = {"mae": mae, "smape": smape, "bias": bias, "mase": mase, "gip_mae": gip_mae}
     return model, features, imp_df, metrics
 
 
