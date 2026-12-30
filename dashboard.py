@@ -1285,7 +1285,7 @@ elif page == "🔋 SMF Tahmin & ML":
     # where the price is already settled, purely to measure accuracy against
     # ground truth. It can never contain a genuinely future prediction.
     df_pred = query(f"""
-        SELECT predicted_date, hour, predicted_smf, smf_low, smf_high, gip_rule_smf,
+        SELECT predicted_date, hour, predicted_smf, smf_low, smf_high, last_trade_smf,
                deficit_low, deficit_high, surplus_low, surplus_high, predicted_direction,
                proba_energy_deficit, proba_energy_surplus, proba_in_balance
         FROM {tbl('gold_smf_predictions')}
@@ -1647,15 +1647,15 @@ elif page == "🔋 SMF Tahmin & ML":
             cm6.metric("Yön Doğruluğu", f"%{direction_acc*100:.1f}",
                        help="Yön modelinin tahmin ettiği sistem yönü (Açık/Fazla/Dengede) gerçekleşenle eşleşme oranı")
 
-            _with_range = merged.dropna(subset=["smf_low"])
+            _with_range = merged.dropna(subset=["smf_low", "last_trade_smf"])
             if not _with_range.empty:
                 _err_model, _err_rule = ((_with_range["smf_try"] - _with_range[c]).abs().mean()
-                                         for c in ("predicted_smf", "gip_rule_smf"))
+                                         for c in ("predicted_smf", "last_trade_smf"))
                 st.caption(
-                    f"Fiyat modeli ({len(_with_range)} saat): ortalama hata {_err_model:,.0f} TL, GİP fiyatı kuralı "
+                    f"Fiyat modeli ({len(_with_range)} saat): ortalama hata {_err_model:,.0f} TL, son GİP işleminin fiyatı "
                     f"{_err_rule:,.0f} TL. %80 aralık gerçekte "
                     f"%{_with_range['smf_try'].between(_with_range['smf_low'], _with_range['smf_high']).mean()*100:.0f} tuttu. "
-                    "Daha eski satırlar GİP fiyatı kuralıyla üretildi.")
+                    "Daha eski satırlarda bu kıyas yok.")
             _scored = merged.dropna(subset=["deficit_low"])
             _scored = _scored[_scored["system_direction"] != "IN_BALANCE"]
             if not _scored.empty:

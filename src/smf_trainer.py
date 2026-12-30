@@ -6,8 +6,8 @@ Purpose : Full retraining on all historical data. Saves model artifact to LAKE_R
 Runtime : about a minute on the laptop.
 
 CatBoost predicts system_direction; smf_price.py turns its chances into a price and a
-range. Over ten 30-day periods, 2 hours ahead, that price was 679 TL off against 746 for
-"SMF = GİP price", better in all ten. The gain is 41 TL at 6 hours, 26 at 12, none at 24.
+range. Over ten 30-day periods, 2 hours ahead, that price was 669 TL off against 702 for
+"SMF = last GİP trade" and 746 for the average GİP price. At 12 hours: 768, 801 and 802.
 
 The classifier was XGBoost until 2026-08-16, when a direct comparison against
 CatBoost/LightGBM/Random Forest (src/smf_direction_model_comparison.py) showed
@@ -370,13 +370,13 @@ def train_direction_classifier(df: pd.DataFrame) -> tuple:
     if DIRECTION_ARCHITECTURE == "plain":
         final_model.fit(_to_float(X), y, sample_weight=sample_weight)
 
-    # Same test month for the price, against "SMF = GİP price".
+    # Same test month for the price, against the best simple rule: SMF = last GİP trade.
     gap = df["smf_try"] - df["ptf_try"]
     price_model = GapForest().fit(_to_float(X_train), y_train, gap[train_mask], w_train)
     median = price_model.quantiles(_to_float(X_test), test_proba, np.full((len(X_test), 1), 0.5))[:, 0]
-    rule = smf_from_gap(X_test["gip_ptf_gap"].fillna(0), X_test["ptf_try"]) - X_test["ptf_try"]
+    rule = smf_from_gap(X_test["gip_last_trade_gap"].fillna(0), X_test["ptf_try"]) - X_test["ptf_try"]
     logger.info(f"Price, last 30 days: error {(gap[test_mask] - median).abs().mean():.0f} TL | "
-                f"GİP price rule {(gap[test_mask] - rule).abs().mean():.0f} TL")
+                f"last GİP trade {(gap[test_mask] - rule).abs().mean():.0f} TL")
     price_model.fit(_to_float(X), y, gap, sample_weight)
 
     metrics = {

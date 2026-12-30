@@ -240,6 +240,7 @@ def _predict(artifact: dict, X: pd.DataFrame, lead_hours) -> pd.DataFrame:
     result = pd.DataFrame(proba, index=X.index, columns=_PROBA_COLS)
     result["predicted_direction"] = [artifact["direction_classes"][i] for i in proba.argmax(axis=1)]
     result["gip_rule_smf"] = smf_from_gap(X["gip_ptf_gap"], X["ptf_try"])
+    result["last_trade_smf"] = smf_from_gap(X["gip_last_trade_gap"], X["ptf_try"])  # the harder benchmark
 
     lead_hours = np.broadcast_to(lead_hours, len(X))
     tail = np.interp(lead_hours, *RANGE_TAIL_BY_LEAD)
@@ -260,7 +261,8 @@ def _predict(artifact: dict, X: pd.DataFrame, lead_hours) -> pd.DataFrame:
 # ── PREDICTION WRITER ─────────────────────────────────────────────────────────
 
 # Added 2026-12-30, NULL in older rows.
-_PRICE_COLS = ["smf_low", "smf_high", "gip_rule_smf", "deficit_low", "deficit_high", "surplus_low", "surplus_high"]
+_PRICE_COLS = ["smf_low", "smf_high", "gip_rule_smf", "deficit_low", "deficit_high", "surplus_low", "surplus_high",
+               "last_trade_smf"]
 
 
 def prepare_tables() -> None:

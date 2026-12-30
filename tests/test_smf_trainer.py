@@ -58,7 +58,7 @@ def test_new_price_columns_are_added_to_an_old_table_and_can_be_empty(monkeypatc
     con.execute(f"CREATE TABLE gold_smf_predictions ({I._PREDICTIONS_DDL})")
     monkeypatch.setattr(I, "db", lambda **_: contextlib.nullcontext(con))
     row = pd.Series({"predicted_smf": 2000.0, "smf_low": 1000.0, "smf_high": 3000.0, "gip_rule_smf": 2100.0,
-                     "deficit_low": 2000.0, "deficit_high": 3100.0, "surplus_low": 900.0, "surplus_high": 1999.0,
+                     "deficit_low": 2000.0, "deficit_high": 3100.0, "surplus_low": 900.0, "surplus_high": 1999.0, "last_trade_smf": 2050.0,
                      "predicted_direction": "IN_BALANCE", **dict.fromkeys(I._PROBA_COLS, 0.3)})
     ts = pd.Timestamp("2026-12-30 10:00")
     I.prepare_tables()
@@ -68,7 +68,7 @@ def test_new_price_columns_are_added_to_an_old_table_and_can_be_empty(monkeypatc
                        ).fetchall() == [(13, 2000.0, None, None, 2100.0)]
     I.write_fixed_horizon_snapshot(ts, row, 1.9)
     assert con.execute(f"SELECT {', '.join(I._PRICE_COLS)} FROM gold_smf_forward_snapshot").fetchall() == [
-        (1000.0, 3000.0, 2100.0, 2000.0, 3100.0, 900.0, 1999.0)]
+        (1000.0, 3000.0, 2100.0, 2000.0, 3100.0, 900.0, 1999.0, 2050.0)]
 
 
 def test_price_check_of_the_range():

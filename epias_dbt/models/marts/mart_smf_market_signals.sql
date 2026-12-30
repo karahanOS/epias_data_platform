@@ -25,7 +25,17 @@ WITH targets AS (
     -- the last two hours of trading
     SUM(price_try * quantity_mwh) FILTER (trade_date + TO_HOURS(trade_hour) >= date + TO_HOURS(hour) - INTERVAL '4' HOUR)
     / SUM(quantity_mwh) FILTER (trade_date + TO_HOURS(trade_hour) >= date + TO_HOURS(hour) - INTERVAL '4' HOUR) AS gip_last_try,
-    STDDEV(price_try) AS gip_price_sd
+    STDDEV(price_try) AS gip_price_sd,
+    ARG_MAX(price_try, (traded_at, CAST(id AS BIGINT))) AS last_trade_try,
+    -- the last 15 minutes before T-2h, and the 45 minutes before them
+    SUM(price_try * quantity_mwh) FILTER (traded_at >= date + TO_HOURS(hour) - INTERVAL '135' MINUTE)
+    / SUM(quantity_mwh) FILTER (traded_at >= date + TO_HOURS(hour) - INTERVAL '135' MINUTE) AS gip_15min_try,
+    SUM(price_try * quantity_mwh) FILTER (traded_at >= date + TO_HOURS(hour) - INTERVAL '180' MINUTE AND traded_at < date + TO_HOURS(hour) - INTERVAL '135' MINUTE)
+    / SUM(quantity_mwh) FILTER (traded_at >= date + TO_HOURS(hour) - INTERVAL '180' MINUTE AND traded_at < date + TO_HOURS(hour) - INTERVAL '135' MINUTE) AS gip_45min_before_try,
+    SUM(price_try * quantity_mwh) FILTER (traded_at >= date + TO_HOURS(hour) - INTERVAL '180' MINUTE)
+    / SUM(quantity_mwh) FILTER (traded_at >= date + TO_HOURS(hour) - INTERVAL '180' MINUTE) AS gip_60min_try,
+    COALESCE(SUM(quantity_mwh) FILTER (traded_at >= date + TO_HOURS(hour) - INTERVAL '135' MINUTE), 0)
+    / SUM(quantity_mwh) FILTER (traded_at >= date + TO_HOURS(hour) - INTERVAL '180' MINUTE) AS gip_15min_share
   FROM {{ ref('stg_idm_transactions') }}
   WHERE
     NOT is_multi_hour_block
@@ -106,6 +116,12 @@ SELECT
   COALESCE(g.gip_last_try, g.gip_vwap_try) - p.ptf_try AS gip_last_gap,
   COALESCE(g.gip_last_try, g.gip_vwap_try) - g.gip_vwap_try AS gip_momentum,
   g.gip_price_sd,
+  -- No trade in the last 15 minutes (always so for hours further ahead): the last trade stands in.
+  COALESCE(g.gip_15min_try, g.last_trade_try) - p.ptf_try AS gip_15min_gap,
+  COALESCE(g.gip_15min_try, g.last_trade_try)
+  - COALESCE(g.gip_45min_before_try, g.gip_60min_try, g.gip_vwap_try) AS gip_15min_move,
+  g.last_trade_try - p.ptf_try AS gip_last_trade_gap,
+  g.gip_15min_share,
   gp.gip_vwap_try - pp.ptf_try AS gip_prev_hour_gap,
   sg.gap AS smf_ptf_gap_last,
   sg.gap_24h AS smf_ptf_gap_24h,

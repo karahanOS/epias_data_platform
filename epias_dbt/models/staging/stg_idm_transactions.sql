@@ -24,6 +24,7 @@ SELECT
   NOT (contractName LIKE 'PH%' OR contractName LIKE '%-01') AS is_multi_hour_block,
   CAST(CAST(CAST(date AS TIMESTAMPTZ) AS TIMESTAMP) AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Istanbul' AS DATE) AS trade_date,
   CAST(SUBSTRING(CAST(hour AS TEXT), 1, 2) AS BIGINT) AS trade_hour,
+  CAST(CAST(date AS TIMESTAMPTZ) AS TIMESTAMP) AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Istanbul' AS traded_at, -- to the second, Turkey time
   CAST(contractName AS TEXT) AS contract_name,
   CAST(price AS DOUBLE) AS price_try,
   CAST(quantity AS DOUBLE) * 0.1 AS quantity_mwh -- EPİAŞ reports lots of 0.1 MWh

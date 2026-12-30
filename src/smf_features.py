@@ -76,6 +76,11 @@ DIRECTION_FEATURE_COLS = [
     "gip_momentum",
     "gip_price_sd",
     "gip_prev_hour_gap",
+    # its last 15 minutes and last trade before the forecast (-11 TL of price error 2h ahead)
+    "gip_15min_gap",
+    "gip_15min_move",
+    "gip_last_trade_gap",
+    "gip_15min_share",
     # consumption minus forecast:
     "load_surprise_last",
     "load_surprise_24h",

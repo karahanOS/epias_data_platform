@@ -14,11 +14,13 @@ WITH smf AS (
   FROM {{ ref('stg_generation') }} AS g
   JOIN {{ ref('stg_dpp') }} AS d USING (date, hour)
 ), gip AS (
-  SELECT date, hour, SUM(price_try * quantity_mwh) / SUM(quantity_mwh) AS vwap
+  SELECT date, hour, SUM(price_try * quantity_mwh) / SUM(quantity_mwh) AS vwap,
+    ARG_MAX(price_try, (traded_at, CAST(id AS BIGINT))) AS last_trade
   FROM {{ ref('stg_idm_transactions') }}
   WHERE
     NOT is_multi_hour_block
     AND DATE_DIFF('hour', trade_date + TO_HOURS(trade_hour), date + TO_HOURS(hour)) >= 3
+    AND traded_at < date + TO_HOURS(hour) - INTERVAL '2' HOUR
   GROUP BY date, hour
 )
 SELECT m.date, m.hour
@@ -42,3 +44,4 @@ LEFT JOIN gip AS g USING (date, hour)
 WHERE
   (m.gip_ptf_gap IS NULL) <> (g.vwap IS NULL)
   OR ABS(m.gip_ptf_gap - (g.vwap - p.ptf_try)) > 0.01
+  OR ABS(m.gip_last_trade_gap - (g.last_trade - p.ptf_try)) > 0.01
