@@ -38,6 +38,7 @@ SOURCES: dict[str, dict] = {
     "idm_transactions":    dict(pk=["date", "contractName", "id"], double=["price", "quantity"]),
     "weather":             dict(pk=["date", "city"], rename={"datetime": "date"},
                                 double=["temperature_2m", "wind_speed_10m", "shortwave_radiation", "relative_humidity_2m"]),
+    "temperature_forecast": dict(pk=["date", "city"], rename={"datetime": "date"}, double=["temperature_2m"]),
     "order_up":            dict(pk=["date", "hour"], long=["organizationId"],
                                 double=["upRegulationZeroCodedOfferPrice", "upRegulationDeliveredAmount",
                                         "upRegulationActivatedAmount", "upRegulationOneCoded"]),

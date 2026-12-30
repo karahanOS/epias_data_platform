@@ -39,7 +39,7 @@ def build_smf_features(df: pd.DataFrame) -> pd.DataFrame:
 
 # ── Canonical feature lists ────────────────────────────────────────────────────
 # Order is fixed so joblib-serialised models stay compatible across retrains.
-# 2026-12-30: cut from 48 candidates to 24. Each one was shuffled on 5 unseen months;
+# 2026-12-30: cut from 48 candidates to 24 (ramps and temperature came later). Each one was shuffled on 5 unseen months;
 # those that helped no more than a column of random numbers went out (weekday, month,
 # holiday, outages, SMF and direction of the last hours, rolling SMF averages...).
 # Accuracy on 5 later months stayed the same (67.4% against 67.7%).
@@ -57,6 +57,10 @@ DIRECTION_FEATURE_COLS = [
     "ptf_ramp_next",
     "load_ramp",
     "load_ramp_next",
+
+    # Temperature forecast by 24h before, and its change from the day before
+    "temperature_forecast_c",
+    "temperature_change_24h",
 
     # Same hour last week / the last settled day
     "smf_try_lag_168h",

@@ -190,6 +190,12 @@ def get_weather_data_callable(**context) -> list:
             logger.error("weather/%s hatası: %s", city, exc)
     return rows
 
+def get_temperature_forecast_callable(**context) -> list:
+    # A week ahead, so that forecasts go on for days if Open-Meteo stops answering.
+    ds = context["ds"]
+    end = (datetime.strptime(ds, "%Y-%m-%d") + timedelta(days=6)).strftime("%Y-%m-%d")
+    return WeatherClient().get_temperature_forecast(ds, end)
+
 def get_fx_data_callable(**context) -> list:
     # Runs in epias_daily_pipeline (ds = yesterday). EVDS dates a rate by the day it applies to,
     # so this is the rate announced the business day before ds — no look-ahead (see fx_client.py).
@@ -328,6 +334,20 @@ for _dag_id, _schedule, _wanted, _is_daily in _PIPELINES:
         )
         get_fx >> save_fx
         bronze_dep_tasks.update(weather=save_weather, fx_rates=save_fx)
+    else:
+        get_temp = PythonOperator(
+            task_id="get_temperature_forecast",
+            python_callable=get_temperature_forecast_callable,
+            retries=0,  # the last answer still covers this hour: do not hold up the forecast
+            execution_timeout=timedelta(minutes=2),
+        )
+        save_temp = PythonOperator(
+            task_id="save_temperature_forecast",
+            python_callable=save_bronze_callable,
+            op_kwargs={"task_id": "get_temperature_forecast", "bucket_path": "bronze/temperature_forecast"},
+        )
+        get_temp >> save_temp
+        bronze_dep_tasks["temperature_forecast"] = save_temp
 
     for key, (method, path, allow_empty) in ALL_SOURCES.items():
         get_t = PythonOperator(

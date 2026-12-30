@@ -100,6 +100,8 @@ SELECT
   pn.ptf_try - p.ptf_try AS ptf_ramp_next,
   t.load_ramp,
   t.load_ramp_next,
+  tf.temperature_forecast_c,
+  tf.temperature_forecast_c - ty.temperature_forecast_c AS temperature_change_24h,
   g.gip_vwap_try - p.ptf_try AS gip_ptf_gap,
   COALESCE(g.gip_last_try, g.gip_vwap_try) - p.ptf_try AS gip_last_gap,
   COALESCE(g.gip_last_try, g.gip_vwap_try) - g.gip_vwap_try AS gip_momentum,
@@ -127,6 +129,10 @@ LEFT JOIN {{ ref('mart_ptf_realized') }} AS pp
   ON pp.date + TO_HOURS(pp.hour) = t.ts - INTERVAL '1' HOUR
 LEFT JOIN {{ ref('mart_ptf_realized') }} AS pn
   ON pn.date + TO_HOURS(pn.hour) = t.ts + INTERVAL '1' HOUR
+LEFT JOIN {{ ref('stg_temperature_forecast') }} AS tf
+  ON tf.date = t.date AND tf.hour = t.hour
+LEFT JOIN {{ ref('stg_temperature_forecast') }} AS ty
+  ON ty.date = t.date - INTERVAL '1' DAY AND ty.hour = t.hour
 ASOF LEFT JOIN smf_gap AS sg
   ON t.ts - INTERVAL '8' HOUR >= sg.ts
 ASOF LEFT JOIN load_surprise AS ls

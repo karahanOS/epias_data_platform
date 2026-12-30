@@ -160,16 +160,16 @@ def load_shap_importance(table: str) -> pd.DataFrame:
 
 def direction_hit_rate(df: pd.DataFrame) -> np.ndarray:
     """How often a direction forecast with these probabilities really comes true.
-    The model's own percentage is too high: at "75%" it was right 69% of the time.
+    The model's own percentage is too high: at "75%" it was right 71% of the time.
     Measured on 3,600 unseen hours, each forecast 2-12h ahead, Aug-Dec 2026.
     shortcut: fixed table, measure again when the model's inputs or type change."""
     raw = df[["proba_energy_deficit", "proba_energy_surplus", "proba_in_balance"]].astype(float).max(axis=1)
-    hit = np.interp(raw, [0.48, 0.55, 0.65, 0.75, 0.85, 0.92], [0.43, 0.51, 0.59, 0.69, 0.81, 0.93])
+    hit = np.interp(raw, [0.48, 0.55, 0.65, 0.75, 0.85, 0.92], [0.42, 0.50, 0.61, 0.71, 0.83, 0.94])
     return np.where(df["predicted_direction"] == "IN_BALANCE", 0.17, np.where(raw.isna(), np.nan, hit))
 
 def direction_label(df: pd.DataFrame) -> np.ndarray:
     """Açık / Fazla, or Kararsız where such forecasts come true less than 60% of the time.
-    On unseen hours that is a third of the hours 2h ahead, and the rest are 77% right."""
+    On unseen hours that is a third of the hours 2h ahead, and the rest are 76% right."""
     return np.where(direction_hit_rate(df) < 0.60, "Kararsız", df["predicted_direction"].map(
         {"ENERGY_DEFICIT": "Açık", "ENERGY_SURPLUS": "Fazla", "IN_BALANCE": "Dengede"}))
 
@@ -1548,7 +1548,8 @@ elif page == "🔋 SMF Tahmin & ML":
         st.caption(
             "Güven = bu kadar emin olunan geçmiş tahminlerin gerçekte tutma oranı; %60'ın altı Kararsız sayılır. "
             "Soluk çubuklar 2 saatten uzak saatlerdir ve düşük güvenilirliktedir: yön tahmini 2 saat önce ortalama "
-            "%68, 6–12 saat önce %62 tutuyor (dünün aynı saatindeki yön: %56)."
+            "%69, 6–12 saat önce %63 tutuyor (dünün aynı saatindeki yön: %56). "
+            "Sıcaklık tahmini: [Open-Meteo.com](https://open-meteo.com/) (CC BY 4.0)."
         )
 
     # ── BACKTESTING ───────────────────────────────────────────────────────────

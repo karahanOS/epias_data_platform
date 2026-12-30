@@ -117,6 +117,9 @@ sources:
         description: "Açık Meteo saatlik hava durumu (4 şehir: İstanbul, İzmir, Konya, Ankara)"
         freshness: {warn_after: {count: 30, period: hour}, error_after: {count: 72, period: hour}}
 
+      - name: temperature_forecast
+        description: "Open-Meteo: 24 saat önceden tahmin edilen sıcaklık (weather_client.CITIES şehirleri). Her çekim 7 gün ileriyi kapsar"
+
       - name: fx_rates
         description: "TCMB EVDS günlük USD/TRY + EUR/TRY alış kuru (TP.DK.USD.A.YTL, TP.DK.EUR.A.YTL) — kurun uygulandığı güne tarihli"
         freshness: {warn_after: {count: 30, period: hour}, error_after: {count: 96, period: hour}}

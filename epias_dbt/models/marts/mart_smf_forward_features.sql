@@ -245,6 +245,8 @@ SELECT
   ptf_ramp_next,
   load_ramp,
   load_ramp_next,
+  temperature_forecast_c,
+  temperature_change_24h,
   gip_ptf_gap,
   gip_last_gap,
   gip_momentum,

@@ -61,13 +61,14 @@ def main():
     import pyarrow.parquet as pq
     import silver
     from config import LAKE_ROOT, write_bronze
-    from epias_dag import get_epias_data_callable, get_weather_data_callable
+    from epias_dag import get_epias_data_callable, get_temperature_forecast_callable, get_weather_data_callable
     from epias_sources import EPIAS_SOURCES
 
     logging.disable(logging.WARNING)
     fetchers = {k: (v[1], lambda ds, m=v[0]: get_epias_data_callable(m, ds=ds))
                 for k, v in EPIAS_SOURCES.items() if v[4] and k not in SKIP}
     fetchers["weather"] = ("bronze/weather", lambda ds: get_weather_data_callable(ds=ds))
+    fetchers["temperature_forecast"] = ("bronze/temperature_forecast", lambda ds: get_temperature_forecast_callable(ds=ds))
     wanted = a.sources.split(",") if a.sources else list(fetchers)
 
     first, last = (datetime.strptime(d, "%Y-%m-%d") for d in (a.start, a.end))

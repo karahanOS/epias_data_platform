@@ -86,6 +86,17 @@ models:
       - name: city_name
         tests: [not_null]
 
+  - name: stg_temperature_forecast
+    description: "24 saat önceden tahmin edilen sıcaklık, şehirlerin ortalaması, saatlik (open-meteo)"
+    tests:
+      - dbt_utils.unique_combination_of_columns:
+          combination_of_columns:
+            - date
+            - hour
+    columns:
+      - name: temperature_forecast_c
+        tests: [not_null]
+
   - name: stg_generation
     description: "Gerçek zamanlı üretim — kaynak tipi bazlı saatlik (EPIAS)"
     tests:
