@@ -1,8 +1,8 @@
 """
-smf_inference.py — 2-Stage XGBoost SMF Hourly Inference Job
+smf_inference.py — SMF Hourly Inference Job (direction model + GİP price rule)
 ==============================================================
 Cadence : Hourly via Airflow — task_id: run_smf_inference
-Purpose : Load pre-trained direction+price models from GCS, predict every hour
+Purpose : Load the direction model, predict every hour
           that has become newly available since the last write (backtest path)
           plus every genuinely-future hour (forward path), write results to
           BigQuery. Mirrors ptf_inference.py's structure and rationale closely
@@ -18,7 +18,7 @@ import duckdb
 import pandas as pd
 from datetime import datetime, timezone
 from config import MODEL_DIR, db
-from smf_features import build_smf_features, smf_from_gap, DIRECTION_FEATURE_COLS, PRICE_FEATURE_COLS, DIRECTION_CLASSES
+from smf_features import build_smf_features, smf_from_gap, DIRECTION_FEATURE_COLS, DIRECTION_CLASSES
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("SMFInference")
@@ -76,13 +76,13 @@ _PROBA_COLS = [f"pred_proba_{c.lower()}" for c in DIRECTION_CLASSES]
 # ── MODEL LOADER ──────────────────────────────────────────────────────────────
 
 def load_model() -> dict:
-    """Load the combined direction+price model artifact written by smf_trainer.py."""
+    """Load the direction model artifact written by smf_trainer.py."""
     logger.info(f"Loading model from {MODEL_PATH}...")
     artifact = joblib.load(MODEL_PATH)
-    if artifact.get("price_target") != "smf_minus_ptf":
-        raise RuntimeError("This model predicts SMF itself, not SMF - PTF. Retrain with smf_trainer.py.")
+    if artifact["direction_features"] != DIRECTION_FEATURE_COLS:
+        raise RuntimeError("This model was trained on other inputs. Retrain with smf_trainer.py.")
     logger.info("Model loaded.")
-    return artifact  # {"direction_model", "price_model", "direction_classes", "direction_features", "price_features"}
+    return artifact  # {"direction_model", "direction_classes", "direction_features"}
 
 
 # ── FEATURE EXTRACTION ────────────────────────────────────────────────────────
@@ -220,25 +220,13 @@ def build_forward_inference_features(df: pd.DataFrame, direction_features: list)
     return batch
 
 
-def _predict_both_stages(artifact: dict, X_direction: pd.DataFrame) -> pd.DataFrame:
-    """Runs Stage 1 (direction) then Stage 2 (price, fed Stage 1's
-    probabilities) — the same feature construction used at training time.
-    Returns a DataFrame indexed like X_direction with predicted_direction,
-    the 3 probability columns, and predicted_smf.
-    """
-    direction_model = artifact["direction_model"]
-    price_model     = artifact["price_model"]
-    classes         = artifact["direction_classes"]
-    price_features  = artifact["price_features"]
-
-    proba = direction_model.predict_proba(X_direction)
-    result = pd.DataFrame(proba, index=X_direction.index, columns=_PROBA_COLS)
-    result["predicted_direction"] = [classes[i] for i in proba.argmax(axis=1)]
-
-    X_price = pd.concat([X_direction, result[_PROBA_COLS]], axis=1)
-    X_price = X_price.reindex(columns=price_features).astype("float64")
-    result["predicted_smf"] = smf_from_gap(price_model.predict(X_price), X_price["ptf_try"])
-
+def _predict(artifact: dict, X: pd.DataFrame) -> pd.DataFrame:
+    """Direction and its probabilities from the model; SMF = the GİP price, or
+    PTF where GİP has not traded yet (the missing gap arrives here as 0)."""
+    proba = artifact["direction_model"].predict_proba(X)
+    result = pd.DataFrame(proba, index=X.index, columns=_PROBA_COLS)
+    result["predicted_direction"] = [artifact["direction_classes"][i] for i in proba.argmax(axis=1)]
+    result["predicted_smf"] = smf_from_gap(X["gip_ptf_gap"], X["ptf_try"])
     return result
 
 
@@ -403,7 +391,7 @@ def run_backtest_inference(artifact: dict) -> int:
         logger.info("Backtest inference: no new settled hours to predict.")
         return 0
 
-    predictions = _predict_both_stages(artifact, X_batch)
+    predictions = _predict(artifact, X_batch)
     for ts, row in predictions.iterrows():
         write_prediction(predicted_date=ts, row=row, table=PREDICTIONS_TABLE)
 
@@ -457,7 +445,7 @@ def run_forward_forecast(artifact: dict) -> int:
     if X_batch.empty:
         return 0
 
-    predictions = _predict_both_stages(artifact, X_batch)
+    predictions = _predict(artifact, X_batch)
     # Anchored to wall-clock now, NOT S (last real-published SMF hour) — see
     # FORWARD_SNAPSHOT_LEAD_HOURS's 2026-08-21 comment above for why the S
     # anchor (tried earlier the same day) was wrong: real trading happens

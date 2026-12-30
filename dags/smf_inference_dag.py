@@ -1,7 +1,7 @@
 """
 smf_inference_dag.py — Hourly SMF Inference DAG
 ==================================================
-Runs after every hourly dbt build. Loads pre-trained direction+price models from LAKE_ROOT/models, predicts
+Runs after every hourly dbt build. Loads the direction model from LAKE_ROOT/models, predicts
 SMF (and system direction) for every newly-settled and genuinely-future hour,
 writes results to DuckDB (gold_smf_predictions / gold_smf_forward_predictions).
 No build, no forecast: a failed build sends its own email.

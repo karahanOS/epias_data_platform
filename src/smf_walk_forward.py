@@ -1,6 +1,6 @@
 """
-smf_walk_forward.py — 5-window walk-forward validation for the SMF 2-stage
-forecaster (ADR-09, 2026-08-25 — see plans/09-smf-forecaster-validation-methodology.md).
+smf_walk_forward.py — 5-window walk-forward validation for the SMF
+direction classifier (ADR-09, 2026-08-25 — see plans/09-smf-forecaster-validation-methodology.md).
 
 Three feature/architecture attempts on 2026-08-25 (gip_gop_spread_lag24,
 direction_persistence_lag8h, CatBoost+RF blend) were all evaluated on a single
@@ -14,15 +14,14 @@ no walk-forward function exists anywhere in history). This ports the same
 METHODOLOGY as permanent, reusable infrastructure instead.
 
 Design: reuses smf_trainer.py's real production functions
-(extract_training_data, engineer_features, train_direction_classifier,
-train_price_regressor) completely unmodified. Each window is produced by
+(extract_training_data, engineer_features, train_direction_classifier) completely unmodified. Each window is produced by
 truncating the already-engineered dataframe to end at that window's boundary
 and letting those functions' existing "last 30 days is test" convention do
 the rest — recency weighting and the naive-T-24h baseline both naturally
 re-anchor to each window's own truncated "now" this way. No GCS upload; this
 is a validation tool, not the trainer. To re-test a feature/architecture
 change through this harness (ADR-09 Action Item 2), monkeypatch
-smf_trainer.DIRECTION_FEATURE_COLS / PRICE_FEATURE_COLS (or USE_DIRECTION_BLEND)
+smf_trainer.DIRECTION_FEATURE_COLS (or DIRECTION_ARCHITECTURE)
 before calling run(), same pattern the 2026-08-25 ablation scripts used for
 the single-window comparisons.
 
@@ -59,10 +58,7 @@ def run(n_windows: int = N_WINDOWS_DEFAULT, label: str = "") -> pd.DataFrame:
         print(f"\n{'='*70}\nWindow {i}{tag}: test = {window_start.date()} -> "
               f"{window_end.date()} | rows available: {len(df_window):,}\n{'='*70}")
 
-        direction_model, oof_proba, direction_features, _, direction_metrics = \
-            T.train_direction_classifier(df_window)
-        _, _, _, price_metrics = \
-            T.train_price_regressor(df_window, oof_proba)
+        *_, direction_metrics = T.train_direction_classifier(df_window)
 
         rows.append({
             "window": i,
@@ -70,11 +66,6 @@ def run(n_windows: int = N_WINDOWS_DEFAULT, label: str = "") -> pd.DataFrame:
             "test_end": window_end.date(),
             "dir_accuracy": round(direction_metrics["accuracy"], 4),
             "dir_naive": round(direction_metrics["naive_accuracy"], 4),
-            "price_mae": round(price_metrics["mae"], 2),
-            "gip_mae": round(price_metrics["gip_mae"], 2),
-            "price_smape": round(price_metrics["smape"] * 100, 2),
-            "price_bias": round(price_metrics["bias"], 2),
-            "price_mase": round(price_metrics["mase"], 4),
         })
 
     result = pd.DataFrame(rows)
@@ -83,13 +74,9 @@ def run(n_windows: int = N_WINDOWS_DEFAULT, label: str = "") -> pd.DataFrame:
 
     if not result.empty:
         dir_wins  = int((result["dir_accuracy"] > result["dir_naive"]).sum())
-        mase_wins = int((result["price_mase"] < 1.0).sum())
         print(f"\nDirection beats naive T-24h in {dir_wins}/{len(result)} windows.")
-        print(f"Price beats naive T-24h (MASE<1.0) in {mase_wins}/{len(result)} windows.")
         print(f"Mean dir_accuracy: {result['dir_accuracy'].mean():.4f} "
               f"(std: {result['dir_accuracy'].std():.4f})")
-        print(f"Mean price_mase:   {result['price_mase'].mean():.4f} "
-              f"(std: {result['price_mase'].std():.4f})")
 
     return result
 

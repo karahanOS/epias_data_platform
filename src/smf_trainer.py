@@ -1,28 +1,20 @@
 """
-smf_trainer.py — 2-Stage XGBoost SMF Training Job (direction classifier + price regressor)
-============================================================================================
+smf_trainer.py — SMF Training Job (system direction classifier)
+================================================================
 Cadence : Weekly via Airflow — task_id: train_smf_model
 Purpose : Full retraining on all historical data. Saves model artifact to LAKE_ROOT/models.
-Runtime : 30-45 minutes on the laptop, almost all of it the Optuna search for Stage 1.
+Runtime : 30-45 minutes on the laptop, almost all of it the Optuna search.
 
-Mirrors ptf_trainer.py's structure closely (Optuna for Stage 1, TimeSeriesSplit CV, recency
-weighting, MASE-vs-naive benchmark). The addition here is the 2-stage design:
-Stage 1 (CatBoostClassifier) predicts system_direction; Stage 2 (XGBRegressor)
-predicts smf_try using Stage 1's class probabilities as extra input features.
+CatBoost predicts system_direction. SMF itself has no model: smf_inference.py uses
+the GİP price, or PTF before GİP trades. An XGBoost price model was removed on
+2026-12-30: over five 30-day periods its error was 729 TL against 716 for that rule
+2 hours ahead, and the two were level at 6, 12 and 24 hours.
 
-Stage 1 was XGBoost until 2026-08-16, when a direct comparison against
+The classifier was XGBoost until 2026-08-16, when a direct comparison against
 CatBoost/LightGBM/Random Forest (src/smf_direction_model_comparison.py) showed
 CatBoost with meaningfully better macro F1 (0.47 vs 0.44) and macro AUC (0.80
 vs 0.75) on real backtest data — see that script's results CSV.
 
-Stage-1-into-Stage-2 leakage: Stage 2's training features use Stage 1's
-OUT-OF-FOLD probabilities (via TimeSeriesSplit), not the fully-fit classifier's
-in-sample predict_proba() — otherwise Stage 2 would implicitly see Stage 1
-"cheating" on the training labels it already memorized, inflating backtest
-accuracy in a way that wouldn't hold at real inference time (where Stage 1
-genuinely has never seen the target hour). The final deployed Stage 1 model is
-still fit on the FULL training set — only the features fed into Stage 2's
-training use the OOF variant.
 """
 
 import logging
@@ -31,10 +23,9 @@ import warnings
 import joblib
 import numpy as np
 import pandas as pd
-import xgboost as xgb
 from catboost import CatBoostClassifier
 from sklearn.ensemble import RandomForestClassifier
-from sklearn.metrics import mean_absolute_error, log_loss, accuracy_score
+from sklearn.metrics import log_loss, accuracy_score
 from sklearn.model_selection import TimeSeriesSplit
 
 try:
@@ -46,8 +37,8 @@ except ImportError:
 
 from config import MODEL_DIR, db
 from smf_features import (
-    build_smf_features, DIRECTION_FEATURE_COLS, PRICE_FEATURE_COLS, DIRECTION_CLASSES,
-    smf_from_gap, BlendedDirectionClassifier, OrdinalDirectionClassifier, ordinal_cumulative_to_class_proba,
+    build_smf_features, DIRECTION_FEATURE_COLS, DIRECTION_CLASSES,
+    BlendedDirectionClassifier, OrdinalDirectionClassifier,
     ORDINAL_RANK,
 )
 
@@ -57,7 +48,6 @@ logger = logging.getLogger("SMFTrainer")
 
 MODEL_PATH                = MODEL_DIR / "smf_xgb_model.joblib"   # read by smf_inference.py
 DIRECTION_IMPORTANCE_PATH = MODEL_DIR / "smf_direction_importance.csv"
-PRICE_IMPORTANCE_PATH     = MODEL_DIR / "smf_price_importance.csv"
 
 OPTUNA_N_TRIALS = 20
 
@@ -134,7 +124,7 @@ def engineer_features(df: pd.DataFrame) -> pd.DataFrame:
         logger.info(f"NaN counts before dropna:\n{nan_cols.to_string()}")
 
     # Drop rows where target or core lag features are NaN (warm-up window), and
-    # where the direction label itself is missing (can't train Stage 1 without it).
+    # where the direction label itself is missing (can't train without it).
     required = [c for c in ["smf_try", "ptf_try", "smf_try_lag_24h", "smf_try_lag_168h", "system_direction"]
                 if c in df.columns]
     before = len(df)
@@ -216,11 +206,8 @@ def _optimise_classifier_hyperparams(X: pd.DataFrame, y: np.ndarray,
 def _generate_oof_direction_probabilities(X: pd.DataFrame, y: np.ndarray,
                                            sample_weight: pd.Series,
                                            params: dict) -> pd.DataFrame:
-    """Out-of-fold class probabilities via TimeSeriesSplit — see module
-    docstring for why Stage 2 must train on these, not the final model's
-    in-sample predict_proba(). Rows before the first fold's validation start
-    have no OOF coverage and are returned as NaN (dropped before Stage 2
-    training)."""
+    """Out-of-fold class probabilities via TimeSeriesSplit, used to pick the blend
+    weight. Rows before the first fold's validation start stay NaN."""
     tscv = TimeSeriesSplit(n_splits=3)
     X_f = _to_float(X)
     n_classes = len(DIRECTION_CLASSES)
@@ -336,37 +323,9 @@ def _ordinal_binary_classifier(params: dict) -> CatBoostClassifier:
     )
 
 
-def _generate_oof_ordinal_probabilities(X: pd.DataFrame, y_rank: np.ndarray,
-                                         sample_weight: pd.Series, params: dict) -> pd.DataFrame:
-    """OOF probabilities for the ordinal architecture — same TimeSeriesSplit
-    discipline as _generate_oof_direction_probabilities(), decoded via
-    ordinal_cumulative_to_class_proba() into the same 3-column _PROBA_COLS
-    layout every other architecture produces."""
-    tscv = TimeSeriesSplit(n_splits=3)
-    X_f = _to_float(X)
-    oof = pd.DataFrame(np.nan, index=X.index, columns=_PROBA_COLS)
-
-    y_ge_balance = (y_rank >= 1).astype(int)
-    y_ge_surplus = (y_rank >= 2).astype(int)
-
-    for tr_idx, val_idx in tscv.split(X_f):
-        m_bal = _ordinal_binary_classifier(params)
-        m_bal.fit(X_f.iloc[tr_idx], y_ge_balance[tr_idx], sample_weight=sample_weight.iloc[tr_idx])
-        m_sur = _ordinal_binary_classifier(params)
-        m_sur.fit(X_f.iloc[tr_idx], y_ge_surplus[tr_idx], sample_weight=sample_weight.iloc[tr_idx])
-
-        p_bal = m_bal.predict_proba(X_f.iloc[val_idx])[:, 1]
-        p_sur = m_sur.predict_proba(X_f.iloc[val_idx])[:, 1]
-        oof.iloc[val_idx] = ordinal_cumulative_to_class_proba(p_bal, p_sur, DIRECTION_CLASSES)
-
-    covered = oof.dropna().shape[0]
-    logger.info(f"OOF ordinal direction probabilities: {covered:,}/{len(oof):,} rows covered.")
-    return oof
-
-
 def train_direction_classifier(df: pd.DataFrame) -> tuple:
-    """Returns (final_model, oof_probabilities_df, y_encoded, accuracy_metrics).
-    Stage 1 architecture controlled by DIRECTION_ARCHITECTURE ("plain" |
+    """Returns (final_model, features, importance_df, accuracy_metrics).
+    Architecture controlled by DIRECTION_ARCHITECTURE ("plain" |
     "blend" | "ordinal") — see that constant's comment above."""
     features = DIRECTION_FEATURE_COLS  # a missing column must fail, not be dropped silently
     y_raw = df["system_direction"].values
@@ -399,7 +358,6 @@ def train_direction_classifier(df: pd.DataFrame) -> tuple:
 
     if DIRECTION_ARCHITECTURE == "ordinal":
         y_rank_train = np.array([ORDINAL_RANK[v] for v in y_raw_train])
-        oof_proba = _generate_oof_ordinal_probabilities(X_train, y_rank_train, w_train, best_params)
 
         y_ge_balance = (y_rank_train >= 1).astype(int)
         y_ge_surplus = (y_rank_train >= 2).astype(int)
@@ -419,7 +377,6 @@ def train_direction_classifier(df: pd.DataFrame) -> tuple:
             cb_oof = _generate_oof_direction_probabilities(X_train, y_train, w_train, best_params)
             rf_oof = _generate_oof_rf_probabilities(X_train, y_train, w_train)
             alpha, _ = _select_blend_alpha(cb_oof, rf_oof, y_train, X_train.index)
-            oof_proba = alpha * cb_oof + (1 - alpha) * rf_oof
 
             rf_final = _random_forest_classifier()
             rf_final.fit(_to_float(X_train), y_train, sample_weight=w_train)
@@ -427,7 +384,6 @@ def train_direction_classifier(df: pd.DataFrame) -> tuple:
             final_model = BlendedDirectionClassifier(cb_final, rf_final, alpha)
         else:
             alpha = 1.0
-            oof_proba = _generate_oof_direction_probabilities(X_train, y_train, w_train, best_params)
             final_model = cb_final
 
         imp_model = cb_final
@@ -435,8 +391,6 @@ def train_direction_classifier(df: pd.DataFrame) -> tuple:
     # Held-out accuracy vs. naive "same direction as T-24h" baseline.
     test_proba = final_model.predict_proba(_to_float(X_test))
     test_pred  = test_proba.argmax(axis=1)
-    # Stage 2 is tested on this same month, with probabilities from a model that never saw it.
-    oof_proba = pd.concat([oof_proba, pd.DataFrame(test_proba, index=X_test.index, columns=_PROBA_COLS)])
     acc = accuracy_score(y_test, test_pred)
 
     naive_lookup_ts = df.index[test_mask] - pd.Timedelta(hours=24)
@@ -476,84 +430,7 @@ def train_direction_classifier(df: pd.DataFrame) -> tuple:
         "accuracy": acc, "naive_accuracy": naive_acc, "blend_alpha": alpha,
         "severe_miss_rate": severe_miss_rate,
     }
-    return final_model, oof_proba, features, imp_df, metrics
-
-
-# ── STAGE 2: PRICE REGRESSOR ───────────────────────────────────────────────────
-
-_REG_PARAMS = {
-    "n_estimators":     800,
-    "learning_rate":    0.03,
-    "max_depth":        6,
-    "subsample":        0.8,
-    "colsample_bytree": 0.8,
-    "min_child_weight": 3,
-    "gamma":            0.1,
-    "reg_alpha":        0.1,
-    "reg_lambda":       2.0,
-    "random_state":     42,
-    "objective":        "reg:absoluteerror",
-}
-
-
-def train_price_regressor(df: pd.DataFrame, oof_proba: pd.DataFrame) -> tuple:
-    """Trains Stage 2 on rows with OOF direction-probability coverage only
-    (see _generate_oof_direction_probabilities' docstring)."""
-    target = "smf_try"
-
-    df_with_proba = df.join(oof_proba, how="left")
-    covered = df_with_proba.dropna(subset=_PROBA_COLS)
-    logger.info(f"Price regressor training set (OOF-covered rows): {len(covered):,}/{len(df):,}")
-
-    features = PRICE_FEATURE_COLS
-
-    split_date = covered.index.max() - pd.Timedelta(days=30)
-    X, gap = _to_float(covered[features]), covered[target] - covered["ptf_try"]  # see smf_from_gap
-    X_train, y_train = X[X.index < split_date], gap[X.index < split_date]
-    X_test,  y_test  = X[X.index >= split_date], covered.loc[X.index >= split_date, target]
-
-    sample_weight = compute_recency_weights(X_train.index)
-
-    logger.info(f"Price — Train: {len(X_train):,} rows | Test (last 30d): {len(X_test):,} rows | "
-                f"Features: {len(features)}")
-
-    # No early stopping on the test month: it would pick the tree count that suits
-    # the very data the model is scored on.
-    model = xgb.XGBRegressor(**_REG_PARAMS)
-    model.fit(
-        X_train, y_train,
-        sample_weight=sample_weight,
-    )
-
-    preds = pd.Series(smf_from_gap(model.predict(X_test), X_test["ptf_try"]), index=y_test.index)
-    mae   = mean_absolute_error(y_test, preds)
-    err   = y_test - preds
-    bias  = -err.mean()
-
-    denom = (y_test.abs() + preds.abs()) / 2
-    smape = err.abs().div(denom.replace(0, float("nan"))).mean()
-
-    naive_pred = covered.loc[y_test.index, "smf_try_lag_24h"]
-    naive_mae  = mean_absolute_error(y_test, naive_pred)
-    mase = mae / naive_mae if naive_mae > 0 else float("nan")
-    # The harder benchmark: SMF = the GİP price already known at decision time.
-    gip_mae = mean_absolute_error(y_test, smf_from_gap(X_test["gip_ptf_gap"], X_test["ptf_try"]))
-
-    logger.info(
-        f"Price regressor — MAE: {mae:.2f} TL/MWh | sMAPE: {smape*100:.2f}% | "
-        f"Bias: {bias:+.2f} TL/MWh | MASE (vs T-24h naive): {mase:.3f} | MAE of 'SMF = GİP price': {gip_mae:.2f}"
-    )
-
-    # Scored above; the saved model also learns from the test month.
-    model.fit(X, gap, sample_weight=compute_recency_weights(X.index))
-
-    imp_df = pd.DataFrame({
-        "col_name": features,
-        "feature_importance_vals": model.feature_importances_,
-    }).sort_values("feature_importance_vals", ascending=False)
-
-    metrics = {"mae": mae, "smape": smape, "bias": bias, "mase": mase, "gip_mae": gip_mae}
-    return model, features, imp_df, metrics
+    return final_model, features, imp_df, metrics
 
 
 # ── ARTIFACT WRITE ────────────────────────────────────────────────────────────
@@ -581,29 +458,22 @@ def run():
 
     df_engineered = engineer_features(df_raw)
 
-    direction_model, oof_proba, direction_features, direction_imp, direction_metrics = \
+    direction_model, direction_features, direction_imp, direction_metrics = \
         train_direction_classifier(df_engineered)
-    price_model, price_features, price_imp, price_metrics = \
-        train_price_regressor(df_engineered, oof_proba)
 
     logger.info(
         f"Training complete — Direction accuracy: {direction_metrics['accuracy']:.3f} "
-        f"(naive: {direction_metrics['naive_accuracy']:.3f}) | "
-        f"Price MASE: {price_metrics['mase']:.3f}"
+        f"(naive: {direction_metrics['naive_accuracy']:.3f})"
     )
 
     MODEL_DIR.mkdir(parents=True, exist_ok=True)
     artifact = {
         "direction_model":    direction_model,
-        "price_model":        price_model,
         "direction_classes":  DIRECTION_CLASSES,
         "direction_features": direction_features,
-        "price_features":     price_features,
-        "price_target":       "smf_minus_ptf",
     }
     _atomic_write(MODEL_PATH, lambda p: joblib.dump(artifact, p))
     _atomic_write(DIRECTION_IMPORTANCE_PATH, lambda p: direction_imp.to_csv(p, index=False))
-    _atomic_write(PRICE_IMPORTANCE_PATH, lambda p: price_imp.to_csv(p, index=False))
     logger.info("Training job complete.")
 
 

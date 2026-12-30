@@ -44,7 +44,7 @@ EPIAŞ API & Open-Meteo (Hava Durumu) API & TCMB EVDS (Döviz Kuru)
               ▼                        ▼
     ┌───────────────────┐    ┌──────────────────────┐
     │  SMF Tahminleme    │    │      Streamlit        │
-    │  CatBoost→XGBoost  │───▶│      Dashboard        │
+    │  CatBoost (yön)    │───▶│      Dashboard        │
     │  Eğitim: haftalık  │    │   (dashboard.py)      │
     │  Inference: saatlik│    │  Streamlit Community  │
     │  + Trading Sinyali │    │  Cloud                │
@@ -59,7 +59,7 @@ Hata durumunda: Airflow, Gmail SMTP üzerinden `mehmetkarahanc@gmail.com` adresi
 1. **Ingestion (Bronze):** `src/epias_client.py`, `src/weather_client.py` ve `src/fx_client.py` ile veriler çekilir; ana DAG (`dags/epias_dag.py`, DAG id: `epias_medallion_pipeline_v3`) **saatlik** (`schedule_interval="0 * * * *"`) çalışarak GCS'e (`gs://epias-data-lake/bronze/...`) ham Parquet olarak yazar. Kaynak tanımlarının tek doğrusu `dags/epias_sources.py`'dir (method, GCS yolu, backfill/daily uygunluğu).
 2. **Transformation (Silver):** Silver katmanı artık container içinde çalışan Spark yerine **Dataproc Serverless** üzerinde çalışıyor (`DataprocCreateBatchOperator`, ADR-0002). Kaynaklar `DATAPROC_POOL_SIZE=2` grup halinde konsolide ediliyor (ADR-0003) — cold-start maliyetini (~3-4 dk) 24 kez yerine 2 kez ödemek için.
 3. **Warehouse (Gold):** Silver veriler BigQuery'e köprülenir (`src/load_to_bigquery.py`) ve `epias_dbt/` altındaki dbt modelleri `dbt build --fail-fast` ile staging → marts katmanlarını üretir; hatalı bir model, üzerine kurulu mart'ların o saat build edilmesini durdurur (ADR-0004).
-4. **SMF Tahminleme (ML):** Sistem Marjinal Fiyatı (SMF) için 2 aşamalı model: Aşama 1 `CatBoostClassifier` ile sistem yönünü (`system_direction`: enerji açığı/fazlası) tahmin eder, Aşama 2 `XGBRegressor` bu olasılıkları ek feature olarak kullanıp `smf_try` fiyatını tahmin eder (Aşama 2 eğitiminde sızıntıyı önlemek için out-of-fold olasılıklar kullanılır).
+4. **SMF Tahminleme (ML):** Sistem Marjinal Fiyatı (SMF) için iki çıktı üretilir. Sistem yönünü (`system_direction`: enerji açığı/fazlası) bir `CatBoostClassifier` tahmin eder. Fiyat tahmini için model yoktur: o anki GİP fiyatı, henüz işlem yoksa PTF kullanılır (XGBoost fiyat modeli bu kuralı geçemediği için 2026-12-30'da kaldırıldı).
    - `dags/epias_smf_training_weekly.py` (`epias_smf_training_weekly`, pazartesi 04:00 UTC): `src/smf_trainer.py` ile Optuna + TimeSeriesSplit tabanlı tam yeniden eğitim; model artifact'ı GCS'e yazılır.
    - `dags/smf_inference_dag.py` (`smf_hourly_inference`, saatlik): `src/smf_inference.py` GCS'ten modeli yükler; backtest (`gold_smf_predictions`), ileriye dönük tahmin (`gold_smf_forward_predictions`) ve sabit 7 saat öncesi snapshot'ı (`gold_smf_forward_snapshot_7h`) BigQuery'e yazar. Feature'lar `src/smf_features.py` ve `mart_smf_lag_features` / `mart_smf_forward_features` mart'larından gelir.
    - `src/smf_trading_signal.py` (ADR-08): DUY Madde 28 dengesizlik formülü altında (açık: `GREATEST(PTF,SMF)×1.03`, fazla: `LEAST(PTF,SMF)×0.97`) "GİP'te şimdi kapat" ile "SMF'de dengesizliği kabul et" arasındaki beklenen maliyeti, tahmin belirsizliğini de hesaba katarak (Jensen eşitsizliği) saatlik olarak hesaplar. Bu bir **karar destek** sistemidir; emir iletmez.
@@ -113,7 +113,7 @@ epias_data_platform/
 │   ├── silver_lookback_fix.py        # Silver lookback düzeltmesi (geç güncellenen kayıtlar)
 │   ├── data_quality_check.py         # Veri kalitesi kontrolleri
 │   ├── smf_features.py               # SMF feature engineering
-│   ├── smf_trainer.py                # 2 aşamalı SMF eğitimi (CatBoost → XGBoost)
+│   ├── smf_trainer.py                # SMF yön modeli eğitimi (CatBoost)
 │   ├── smf_inference.py              # SMF tahmin (backtest + forward + 7h snapshot)
 │   ├── smf_trading_signal.py         # Olasılıksal EV trading sinyali (ADR-08)
 │   ├── smf_walk_forward.py           # Walk-forward doğrulama
@@ -164,13 +164,13 @@ Neden tüm silver Spark job'ları numerik kolonları FLOAT64'e cast ediyor? Bron
 
 dbt Path ve Kütüphane bağımlılıkları: Python 3.8 uyumluluğu için `dbt-core < 1.8.0` sürümü sabitlendi ve ENV PATH ayarı ile dbt'nin Airflow içinden sorunsuz tetiklenmesi sağlandı.
 
-**ML kütüphane sürümleri pinli:** `xgboost==2.1.4`, `scikit-learn==1.3.2`, `catboost==1.2.10` (Dockerfile). Pinsiz kurulumda image her rebuild'de PyPI'daki en güncel sürüme kayıyor, VM eğitim ortamından ayrışıp sessizce yanlış tahmin üretiyordu (xgboost 3.x / scikit-learn 1.4+ Python 3.8'i desteklemiyor).
+**ML kütüphane sürümleri pinli:** `scikit-learn==1.3.2`, `catboost==1.2.10` (Dockerfile). Pinsiz kurulumda image her rebuild'de PyPI'daki en güncel sürüme kayıyor, VM eğitim ortamından ayrışıp sessizce yanlış tahmin üretiyordu.
 
 **Zaman aşımı korumaları:** Ana DAG'da `execution_timeout` (30 dk) ve `dagrun_timeout` (1 saat) tanımlı; takılı kalan bir task'ın sessizce tüm saatlik akışı bloke etmesi (zombie-task) engellenir. SMF inference'ta ayrıca freshness watchdog ve zorla çıkış (force-exit) var.
 
 **UTC tarih kesme hatası sınıfı:** Staging modellerinde `CAST(ts AS DATE)` UTC'de keserek TRT'nin ilk 3 saatini bir önceki güne yazıyordu; 13 staging modelde düzeltildi. Yeni staging modelleri bu kalıba karşı kontrol edilmelidir.
 
-**Neden SMF tahmini karar destek, işlem değil?** Model gerçek ama gürültülü bir avantaj sağlıyor (yön doğruluğu ~%70, MASE ~0.77, naif T-24h'yi geçiyor); bu yüzden çıktı emir iletmek yerine trader'a beklenen maliyet karşılaştırması sunuyor (ADR-08, ADR-09).
+**Neden SMF tahmini karar destek, işlem değil?** Model gerçek ama gürültülü bir avantaj sağlıyor (2 saat önce yön doğruluğu ~%63, T-24h kuralı ~%56; 6 saat ve sonrasında fark 1–2 puan); bu yüzden çıktı emir iletmek yerine trader'a beklenen maliyet karşılaştırması sunuyor (ADR-08, ADR-09).
 
 **Maliyet:** BigQuery maliyetinin büyük kısmı, incremental olmayan mart'ların `stg_idm_transactions`'ı her çalışmada tam taramasından geliyordu; bu kalıp birkaç mart'ta düzeltildi. Yeni mart'lar bu açıdan gözden geçirilmelidir.
 

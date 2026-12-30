@@ -1,16 +1,11 @@
 """
-smf_features.py — Shared SMF feature engineering (2-stage: direction + price)
+smf_features.py — Shared SMF feature engineering
 
 Called by both smf_trainer.py (full history) and smf_inference.py (single/batch
 rows). Mirrors ptf_features.py's structure and conventions closely — see that
 file for the calendar/renewable/supply-shock feature rationale, which is
 identical here.
 
-Direction (Stage 1) vs price (Stage 2): PRICE_FEATURE_COLS = DIRECTION_FEATURE_COLS
-plus 3 predicted-probability columns (pred_proba_deficit/surplus/balance) that
-the trainer/inference layer appends at runtime from Stage 1's output — see
-smf_trainer.py's out-of-fold probability discipline (avoids Stage 1 leaking its
-own training labels into Stage 2).
 """
 
 import holidays
@@ -32,8 +27,7 @@ _DIRECTION_VALUES = ["ENERGY_DEFICIT", "ENERGY_SURPLUS", "IN_BALANCE"]
 
 
 def smf_from_gap(gap, ptf):
-    """The price model predicts SMF - PTF, because PTF is known a day ahead and
-    fixes the level. SMF cannot go below the 0 TL floor."""
+    """SMF forecast from a gap to PTF. SMF cannot go below the 0 TL floor."""
     return np.maximum(np.asarray(gap) + np.asarray(ptf), 0)
 
 
@@ -181,26 +175,6 @@ DIRECTION_FEATURE_COLS = [
     "smf_ptf_gap_24h",
     "load_surprise_last",
     "load_surprise_24h",
-]
-
-# Stage 2 (price regressor) inputs = Stage 1 inputs + Stage 1's predicted class
-# probabilities (appended by the trainer/inference layer at runtime — these
-# columns don't come from the Gold mart).
-#
-# 2026-08-25: direction_persistence_lag8h was deployed here price-only after
-# the direction-classifier ablation showed it hurt Stage 1 on sustained
-# streaks. That "price-only" config was never actually validated in isolation
-# though — the ablation script that produced the promising price numbers
-# (777 MAE / 0.757 MASE) put persistence into BOTH stages' feature lists, not
-# price alone, so the improvement was confounded with Stage 1 also having the
-# feature and producing different OOF probabilities. The real price-only
-# deploy came back worse than no-persistence-at-all on every metric (MAE 799,
-# MASE 0.778, bias -114 vs. 786/0.766/-80) — reverted. See
-# memory/smf_model_quality.md for the full story before trying this again.
-PRICE_FEATURE_COLS = DIRECTION_FEATURE_COLS + [
-    "pred_proba_energy_deficit",
-    "pred_proba_energy_surplus",
-    "pred_proba_in_balance",
 ]
 
 # Fixed class order for the direction classifier — must match the label

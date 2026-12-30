@@ -10,7 +10,7 @@ Sayfalar:
   4. 📊 GÖP Piyasa Hacimleri     — mart_gop_volume_analysis + mart_merit_order
   5. 🔋 Arz-Talep & Residual Yük — mart_supply_demand + mart_forecasted_residual_load + mart_ptf_drivers
   6. 🚨 Arz Şoku & Risk          — mart_supply_shock_index
-  7. 🔋 SMF Tahmin & ML          — mart_smf_lag_features + gold_smf_predictions (2-stage: yön + fiyat)
+  7. 🔋 SMF Tahmin & ML          — mart_smf_lag_features + gold_smf_predictions (yön modeli + GİP fiyatı)
 """
 
 import decimal as _decimal
@@ -157,6 +157,15 @@ def _run(sql: str) -> pd.DataFrame:
 def load_shap_importance(table: str) -> pd.DataFrame:
     """SHAP importance CSV written by smf_trainer.py's weekly retrain, published as a table."""
     return _run(f"FROM {table}")
+
+def direction_hit_rate(df: pd.DataFrame) -> np.ndarray:
+    """How often a direction forecast with these probabilities really comes true.
+    The model's own percentage is too high: at "85%" it was right 77% of the time.
+    Measured on 10,800 unseen forecasts made 2-12h ahead, Aug-Dec 2026.
+    shortcut: fixed table, measure again when the model's inputs or type change."""
+    raw = df[["proba_energy_deficit", "proba_energy_surplus", "proba_in_balance"]].astype(float).max(axis=1)
+    hit = np.interp(raw, [0.45, 0.55, 0.65, 0.75, 0.85, 0.93], [0.50, 0.53, 0.60, 0.69, 0.77, 0.91])
+    return np.where(df["predicted_direction"] == "IN_BALANCE", 0.17, np.where(raw.isna(), np.nan, hit))
 
 # NOT persist="disk": Streamlit silently ignores ttl for persisted caches (logs
 # "Persistent cached functions currently don't support TTL"), so a disk-backed
@@ -1245,14 +1254,14 @@ elif page == "🚨 Arz Şoku & Risk":
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# PAGE 7 — SMF TAHMİN & ML (2 aşamalı: yön sınıflandırıcı + fiyat regresörü)
+# PAGE 7 — SMF TAHMİN & ML (yön sınıflandırıcı + GİP fiyatı kuralı)
 # ══════════════════════════════════════════════════════════════════════════════
 elif page == "🔋 SMF Tahmin & ML":
     st.markdown("""
     <div class='page-header'>
         <span class='badge'>ML</span>
-        <h1>SMF Tahmin Modeli — Yön + Fiyat (2 Aşamalı)</h1>
-        <p>CatBoost (yön) + XGBoost (fiyat) backtesting, 8h/24h/168h lag korelasyonları ve feature importance</p>
+        <h1>SMF Tahmini — Sistem Yönü + Fiyat</h1>
+        <p>Yön: CatBoost modeli · Fiyat: GİP fiyatı, işlem yoksa PTF · backtesting, 8h/24h/168h lag korelasyonları ve feature importance</p>
     </div>""", unsafe_allow_html=True)
 
     df_lag = query(f"""
@@ -1323,13 +1332,13 @@ elif page == "🔋 SMF Tahmin & ML":
                             AND CAST(timezone('Europe/Istanbul', CURRENT_TIMESTAMP) AS DATE) + INTERVAL 1 DAY
         ),
         snapshot AS (
-            SELECT predicted_date AS date, hour, predicted_smf AS snapshot_value
+            SELECT *, predicted_date AS date, predicted_smf AS snapshot_value
             FROM {tbl('gold_smf_forward_snapshot')}
             WHERE predicted_date BETWEEN CAST(timezone('Europe/Istanbul', CURRENT_TIMESTAMP) AS DATE) - INTERVAL 1 DAY
                                       AND CAST(timezone('Europe/Istanbul', CURRENT_TIMESTAMP) AS DATE) + INTERVAL 1 DAY
         ),
         live AS (
-            SELECT predicted_date AS date, hour, predicted_smf AS live_value
+            SELECT *, predicted_date AS date, predicted_smf AS live_value
             FROM {tbl('gold_smf_forward_predictions')}
             WHERE predicted_date BETWEEN CAST(timezone('Europe/Istanbul', CURRENT_TIMESTAMP) AS DATE) - INTERVAL 1 DAY
                                       AND CAST(timezone('Europe/Istanbul', CURRENT_TIMESTAMP) AS DATE) + INTERVAL 1 DAY
@@ -1355,6 +1364,10 @@ elif page == "🔋 SMF Tahmin & ML":
             -- value instead of dropping it — that's the actual point of a
             -- forecast-vs-actual comparison.
             COALESCE(sn.snapshot_value, lv.live_value) AS predicted_value,
+            COALESCE(sn.predicted_direction, lv.predicted_direction) AS predicted_direction,
+            COALESCE(sn.proba_energy_deficit, lv.proba_energy_deficit) AS proba_energy_deficit,
+            COALESCE(sn.proba_energy_surplus, lv.proba_energy_surplus) AS proba_energy_surplus,
+            COALESCE(sn.proba_in_balance, lv.proba_in_balance) AS proba_in_balance,
             -- An hour that has already started can no longer be "live" in
             -- any real sense: extract_forward_features() (smf_inference.py)
             -- only re-predicts hours with `datetime > CURRENT_TIMESTAMP`,
@@ -1477,7 +1490,7 @@ elif page == "🔋 SMF Tahmin & ML":
             fig_fwd.add_trace(go.Scatter(
                 x=df_pred_line["datetime"], y=df_pred_line["predicted_value"],
                 mode="lines+markers",
-                name="Model Tahmini",
+                name="Tahmin (GİP fiyatı, yoksa PTF)",
                 line=dict(color="#ff6b35", width=2.5, dash="dash"),
                 marker=dict(
                     size=7,
@@ -1488,7 +1501,7 @@ elif page == "🔋 SMF Tahmin & ML":
                 hovertemplate="%{x|%d %b %H:%M}<br>Tahmin: %{y:,.0f} TL/MWh<br>%{customdata}<extra></extra>",
             ))
         dark(fig_fwd, height=380,
-             title="Saatlik SMF — Gerçekleşen ve Model Tahmini (sonraki saat sabit + canlı)",
+             title="Saatlik SMF — Gerçekleşen ve Tahmin (sonraki 2 saat sabit + canlı)",
              yaxis=dict(title="TL/MWh", gridcolor="rgba(255,255,255,0.05)"),
              hovermode="x unified")
         st.plotly_chart(fig_fwd, use_container_width=True, key="smf_ml_forward")
@@ -1509,8 +1522,29 @@ elif page == "🔋 SMF Tahmin & ML":
             fw3.metric("Min SMF",  f"{_outlook_values.min():,.2f} TL/MWh")
         st.caption(
             f"🔵 {len(df_real_line)} saat gerçekleşen SMF — tahmin değil. "
-            f"🟠 {len(df_pred_frozen)} saat sabit tahmin (sonraki saat ya da daha önce geçmiş, artık değişmez). "
+            f"🟠 {len(df_pred_frozen)} saat sabit tahmin (sonraki 2 saat ya da daha önce geçmiş, artık değişmez). "
             f"🟡 {len(df_pred_live)} saat canlı tahmin (2+ saat sonrası, henüz değişebilir)."
+        )
+
+    if not df_pred_line.empty:
+        fig_dir = go.Figure()
+        for _code, _label, _color in [("ENERGY_DEFICIT", "Açık", "#ef4444"),
+                                      ("ENERGY_SURPLUS", "Fazla", "#22c55e"),
+                                      ("IN_BALANCE", "Dengede", "#94a3b8")]:
+            _d = df_pred_line[df_pred_line["predicted_direction"] == _code]
+            _far = _d["predicted_source"] == "live"
+            fig_dir.add_trace(go.Bar(
+                x=_d["datetime"], y=direction_hit_rate(_d) * 100, name=_label,
+                marker=dict(color=_color, opacity=np.where(_far, 0.35, 1.0)),
+                customdata=np.where(_far, "Düşük güvenilirlik: 2 saatten uzak", "2 saat içindeki ya da geçmiş saat"),
+                hovertemplate="%{x|%d %b %H:%M}<br>Güven: %%{y:.0f}<br>%{customdata}<extra>" + _label + "</extra>"))
+        dark(fig_dir, height=280, title="Tahmini Sistem Yönü ve Güven (%)",
+             yaxis=dict(title="Güven (%)", range=[0, 100], gridcolor="rgba(255,255,255,0.05)"))
+        st.plotly_chart(fig_dir, use_container_width=True, key="smf_ml_direction")
+        st.caption(
+            "Güven = bu kadar emin olunan geçmiş tahminlerin gerçekte tutma oranı. "
+            "Soluk çubuklar 2 saatten uzak saatlerdir ve düşük güvenilirliktedir: yön tahmini 2 saat önce ortalama "
+            "%63, 6–12 saat önce %57 tutuyor (basit kural: %56)."
         )
 
     # ── BACKTESTING ───────────────────────────────────────────────────────────
@@ -1522,7 +1556,7 @@ elif page == "🔋 SMF Tahmin & ML":
             "Airflow DAG: `smf_hourly_inference → run_smf_inference`"
         )
     else:
-        st.markdown("### 🎯 Model Backtesting — Gerçekleşen vs Tahmin (Fiyat + Yön)")
+        st.markdown("### 🎯 Backtesting — Gerçekleşen vs Tahmin (Fiyat + Yön)")
 
         df_pred = df_pred.drop_duplicates(subset=["predicted_date", "hour"])
 
@@ -1581,7 +1615,7 @@ elif page == "🔋 SMF Tahmin & ML":
                        help="<1: model, 'dünkü fiyatı tahmin et' naive yöntemini geçiyor. >1: naive daha iyi.")
             cm5.metric("Bias", f"{bias:+,.2f} TL/MWh")
             cm6.metric("Yön Doğruluğu", f"%{direction_acc*100:.1f}",
-                       help="Stage-1 sınıflandırıcının tahmin ettiği sistem yönü (Açık/Fazla/Dengede) gerçekleşenle eşleşme oranı")
+                       help="Yön modelinin tahmin ettiği sistem yönü (Açık/Fazla/Dengede) gerçekleşenle eşleşme oranı")
 
             # ── Yön Sınıflandırıcı Metrikleri (Precision / Recall / F1 / AUC) ──
             # Macro-averaged (3 sınıfın eşit ağırlıklı ortalaması) — bir azınlık
@@ -1683,7 +1717,7 @@ elif page == "🔋 SMF Tahmin & ML":
                 name="Gerçekleşen", line=dict(color="#00d4ff", width=1.5),
                 connectgaps=False))
             fig4.add_trace(go.Scatter(x=sample.index, y=sample["predicted_smf"],
-                name="Model Tahmini (CatBoost+XGBoost)", line=dict(color="#ff6b35", width=1.5, dash="dash"),
+                name="Tahmin (GİP fiyatı, yoksa PTF)", line=dict(color="#ff6b35", width=1.5, dash="dash"),
                 connectgaps=False))
             dark(fig4, height=420, title="Son 7 Günlük Saatlik Backtesting",
                  yaxis=dict(title="TL/MWh", gridcolor="rgba(255,255,255,0.05)"),
@@ -1700,37 +1734,20 @@ elif page == "🔋 SMF Tahmin & ML":
         else:
             st.info("Tahmin ve gerçekleşen veriler eşleştirilemedi.")
 
-    # Dual SHAP importance — direction classifier + price regressor, each
-    # refreshed on every weekly retrain (see load_shap_importance).
-    shap_col1, shap_col2 = st.columns(2)
-    with shap_col1:
-        try:
-            shap_dir_df = load_shap_importance("smf_direction_importance")
-            fig5 = px.bar(shap_dir_df.head(12),
-                x="feature_importance_vals", y="col_name", orientation="h",
-                color="feature_importance_vals", color_continuous_scale="Tealgrn",
-                title="🔬 Yön Sınıflandırıcı — Feature Importance",
-                labels={"feature_importance_vals": "Skor", "col_name": ""})
-            fig5.update_layout(**DARK_LAYOUT, height=400,
-                yaxis={"categoryorder": "total ascending"},
-                coloraxis_showscale=False)
-            st.plotly_chart(fig5, use_container_width=True, key="smf_ml_shap_dir")
-        except duckdb.CatalogException:
-            st.info("Yön modeli SHAP verisi henüz mevcut değil. smf_trainer.py çalıştırıldıktan sonra görünür.")
-    with shap_col2:
-        try:
-            shap_price_df = load_shap_importance("smf_price_importance")
-            fig6 = px.bar(shap_price_df.head(12),
-                x="feature_importance_vals", y="col_name", orientation="h",
-                color="feature_importance_vals", color_continuous_scale="Blues",
-                title="🔬 Fiyat Regresörü — Feature Importance",
-                labels={"feature_importance_vals": "Skor", "col_name": ""})
-            fig6.update_layout(**DARK_LAYOUT, height=400,
-                yaxis={"categoryorder": "total ascending"},
-                coloraxis_showscale=False)
-            st.plotly_chart(fig6, use_container_width=True, key="smf_ml_shap_price")
-        except duckdb.CatalogException:
-            st.info("Fiyat modeli SHAP verisi henüz mevcut değil. smf_trainer.py çalıştırıldıktan sonra görünür.")
+    # Refreshed on every weekly retrain (see load_shap_importance).
+    try:
+        shap_dir_df = load_shap_importance("smf_direction_importance")
+        fig5 = px.bar(shap_dir_df.head(12),
+            x="feature_importance_vals", y="col_name", orientation="h",
+            color="feature_importance_vals", color_continuous_scale="Tealgrn",
+            title="🔬 Yön Sınıflandırıcı — Feature Importance",
+            labels={"feature_importance_vals": "Skor", "col_name": ""})
+        fig5.update_layout(**DARK_LAYOUT, height=400,
+            yaxis={"categoryorder": "total ascending"},
+            coloraxis_showscale=False)
+        st.plotly_chart(fig5, use_container_width=True, key="smf_ml_shap_dir")
+    except duckdb.CatalogException:
+        st.info("Yön modeli SHAP verisi henüz mevcut değil. smf_trainer.py çalıştırıldıktan sonra görünür.")
 
     # Rolling avg trend
     daily_roll = dfy.groupby("date").agg(
@@ -1928,9 +1945,7 @@ elif page == "💰 Trading Sinyalleri":
         df_live["ev_surplus_settle"] = e_min * SURPLUS_MULT
         df_live["signal_surplus"] = np.where(
             df_live["gip_typical_try"] > df_live["ev_surplus_settle"], "GİP'te Sat", "SMF'de Bırak")
-        df_live["confidence"] = df_live[
-            ["proba_energy_deficit", "proba_energy_surplus", "proba_in_balance"]
-        ].max(axis=1)
+        df_live["confidence"] = direction_hit_rate(df_live)
 
         _direction_labels_tr_live = {
             "ENERGY_DEFICIT": "Açık", "ENERGY_SURPLUS": "Fazla", "IN_BALANCE": "Dengede"}

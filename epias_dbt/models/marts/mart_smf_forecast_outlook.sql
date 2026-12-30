@@ -2,7 +2,7 @@
 
 -- mart_smf_forecast_outlook: single "what do we currently think this hour's
 -- SMF is" series — real settled SMF (mart_smf_realized) preferred; the
--- 2-stage XGBoost forward prediction (gold_smf_forward_predictions) only
+-- forward prediction (gold_smf_forward_predictions: GİP price, else PTF) only
 -- fills hours mart_smf_realized doesn't cover yet. value_source tells
 -- consumers which one a row came from ('realized' | 'model'). Mirrors
 -- mart_ptf_forecast_outlook.sql's centralized real-vs-model coalesce —

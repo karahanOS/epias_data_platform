@@ -32,7 +32,7 @@ TABLES = [
     "mart_supply_shock_index", "stg_price_ind_bid", "stg_smf",
     "stg_system_direction", "stg_weather",
 ]
-CSVS = ["smf_direction_importance", "smf_price_importance"]  # written by smf_trainer.py
+CSVS = ["smf_direction_importance"]  # written by smf_trainer.py
 
 
 def publish(target: str) -> int:
