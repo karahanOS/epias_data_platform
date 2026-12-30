@@ -3,10 +3,8 @@ smf_trading_signal.py — Option B: probabilistic expected-value trading signal
 (ADR-08, plans/08-smf-trading-signal-architecture.md)
 
 Computes, for each hour, the expected cost/value of "let an imbalance settle
-at (predicted) SMF" vs "true up now in GİP" under DUY Madde 28's asymmetric
-settlement formula:
-    deficit: pay  GREATEST(PTF, SMF) x 1.03
-    surplus: get  LEAST(PTF, SMF)    x 0.97
+at (predicted) SMF" vs "true up now in GİP" under the settlement formula of
+DUY article 110 (see settlement.py).
 
 Properly accounts for the price regressor's forecast uncertainty, not just
 its point estimate — E[max(PTF,SMF)] >= max(PTF, E[SMF]) whenever SMF is
@@ -28,15 +26,12 @@ import os
 
 import numpy as np
 import pandas as pd
-from scipy.stats import norm
 
 from config import db
+from settlement import expected_settlement, settlement_prices
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("SMFTradingSignal")
-
-DEFICIT_MULTIPLIER = 1.03
-SURPLUS_MULTIPLIER = 0.97
 
 BACKTEST_TABLE = "gold_smf_trading_backtest"
 _WRITE_COLS = [
@@ -45,22 +40,6 @@ _WRITE_COLS = [
     "cost_follow_signal", "cost_perfect_foresight", "value_always_settle", "value_always_true_up",
     "value_follow_signal", "value_perfect_foresight",
 ]
-
-
-# ── EXPECTED VALUE UNDER UNCERTAINTY ────────────────────────────────────────
-
-def expected_max(mu: np.ndarray, sigma: np.ndarray, a: np.ndarray) -> np.ndarray:
-    """E[max(X, a)] for X ~ N(mu, sigma^2), elementwise — closed-form (same
-    structure as a call option's expected payoff). sigma -> 0 collapses to
-    the plain max(mu, a) a naive point-estimate signal would use."""
-    sigma = np.maximum(sigma, 1e-6)
-    d = (mu - a) / sigma
-    return a + sigma * norm.pdf(d) + (mu - a) * norm.cdf(d)
-
-
-def expected_min(mu: np.ndarray, sigma: np.ndarray, a: np.ndarray) -> np.ndarray:
-    """E[min(X, a)] = mu + a - E[max(X, a)]."""
-    return mu + a - expected_max(mu, sigma, a)
 
 
 # ── DATA LOADING ─────────────────────────────────────────────────────────────
@@ -106,14 +85,17 @@ def load_backtest_frame() -> pd.DataFrame:
             p.predicted_smf, p.predicted_direction,
             s.smf_try AS actual_smf,
             pr.ptf_try,
-            g.gip_vwap_try
+            g.gip_last_hour_vwap_try AS gip_vwap_try,  -- the price still to be had after the forecast
+            d.system_direction
         FROM gold_smf_predictions p
         JOIN stg_smf s
           ON s.date = p.predicted_date AND s.hour = p.hour
         JOIN stg_pricing pr
           ON pr.date = p.predicted_date AND pr.hour = p.hour
         JOIN mart_gip_hourly_reference g
-          ON g.date = p.predicted_date AND g.hour = p.hour
+          ON g.date = p.predicted_date AND g.hour = p.hour AND g.gip_last_hour_vwap_try IS NOT NULL
+        JOIN stg_system_direction d
+          ON d.date = p.predicted_date AND d.hour = p.hour
         ORDER BY p.predicted_date, p.hour
     """
     with db(read_only=True) as con:
@@ -132,19 +114,12 @@ def build_signal(df: pd.DataFrame, sigma_by_direction: pd.Series) -> pd.DataFram
     overall_sigma = sigma_by_direction.mean()
     df["sigma"] = df["predicted_direction"].map(sigma_by_direction).fillna(overall_sigma)
 
-    mu = df["predicted_smf"].to_numpy()
-    sigma = df["sigma"].to_numpy()
-    ptf = df["ptf_try"].to_numpy()
-
-    e_max = expected_max(mu, sigma, ptf)
-    e_min = expected_min(mu, sigma, ptf)
-
-    df["ev_deficit_settle"] = e_max * DEFICIT_MULTIPLIER
+    df["ev_deficit_settle"], df["ev_surplus_settle"] = expected_settlement(
+        df["ptf_try"], df["predicted_smf"], df["sigma"])
     df["ev_deficit_true_up"] = df["gip_vwap_try"]
     df["signal_deficit"] = np.where(
         df["ev_deficit_true_up"] < df["ev_deficit_settle"], "TRUE_UP_GIP", "LET_SETTLE")
 
-    df["ev_surplus_settle"] = e_min * SURPLUS_MULTIPLIER
     df["ev_surplus_true_up"] = df["gip_vwap_try"]
     df["signal_surplus"] = np.where(
         df["ev_surplus_true_up"] > df["ev_surplus_settle"], "TRUE_UP_GIP", "LET_SETTLE")
@@ -161,10 +136,9 @@ def run_backtest(df: pd.DataFrame) -> pd.DataFrame:
     per-hour position direction isn't known without a live position feed
     (see ADR-08)."""
     df = df.copy()
-    realized_max = np.maximum(df["ptf_try"], df["actual_smf"])
-    realized_min = np.minimum(df["ptf_try"], df["actual_smf"])
-
-    df["realized_deficit_settle"] = realized_max * DEFICIT_MULTIPLIER
+    df["realized_deficit_settle"], df["realized_surplus_settle"] = settlement_prices(
+        df["ptf_try"], df["actual_smf"],
+        df["system_direction"] == "ENERGY_DEFICIT", df["system_direction"] == "ENERGY_SURPLUS")
     df["realized_deficit_true_up"] = df["gip_vwap_try"]
     df["cost_always_settle"] = df["realized_deficit_settle"]
     df["cost_always_true_up"] = df["realized_deficit_true_up"]
@@ -174,7 +148,6 @@ def run_backtest(df: pd.DataFrame) -> pd.DataFrame:
     df["cost_perfect_foresight"] = np.minimum(
         df["realized_deficit_settle"], df["realized_deficit_true_up"])
 
-    df["realized_surplus_settle"] = realized_min * SURPLUS_MULTIPLIER
     df["realized_surplus_true_up"] = df["gip_vwap_try"]
     df["value_always_settle"] = df["realized_surplus_settle"]
     df["value_always_true_up"] = df["realized_surplus_true_up"]

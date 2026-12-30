@@ -28,9 +28,18 @@ SELECT
     THEN SUM(price_try * quantity_mwh) / SUM(quantity_mwh)
     ELSE NULL
   END AS gip_vwap_try,
+  -- Trades in the clock hour two hours before delivery: the forecast comes at ten past
+  -- and trading ends 60 minutes before delivery, so only these prices can still be had.
+  SUM(price_try * quantity_mwh) FILTER (WHERE is_last_trading_hour)
+    / NULLIF(SUM(quantity_mwh) FILTER (WHERE is_last_trading_hour), 0) AS gip_last_hour_vwap_try,
   SUM(quantity_mwh) AS gip_volume_mwh,
   COUNT(*) AS gip_transaction_count
-FROM {{ ref('stg_idm_transactions') }}
+FROM (
+  SELECT
+    *,
+    trade_date + TO_HOURS(trade_hour) = date + TO_HOURS(hour - 2) AS is_last_trading_hour
+  FROM {{ ref('stg_idm_transactions') }}
+)
 WHERE
   NOT is_multi_hour_block
 GROUP BY

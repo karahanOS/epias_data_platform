@@ -5,8 +5,8 @@
 -- Yeni kolonlar (Sprint A):
 -- price_block              — Puant/Gündüz/Gece (EPİAŞ haftalık rapor segmentleri)
 -- daily_ptf_range          — O günün MAX(PTF) − MIN(PTF) (pencere fonksiyonu)
--- deficit_settlement_price — GREATEST(PTF, SMF) × 1.03  (DUY Açık takas)
--- surplus_settlement_price — LEAST(PTF, SMF) × 0.97     (DUY Fazla takas)
+-- deficit_settlement_price — açıkta kalan tarafın ödediği dengesizlik fiyatı (DUY m.110)
+-- surplus_settlement_price — fazlada kalan tarafın aldığı fiyat; negatifse o da öder (DUY m.110)
 -- cap_proximity_pct        — PTF / 4.500 × 100           (tavan yakınlık %)
 -- is_zero_price            — PTF = 0 saati (güneş fazlası / düşük talep sinyali)
 -- Tavan: 4.500 TL/MWh (EPDK Karar 14459, 04 Nisan 2026)
@@ -39,23 +39,17 @@ WITH base AS (
       ELSE 'Gece'
     -- EPİAŞ fiyat blokları (Türkiye yerel saati — UTC+3, DST yok)
     END AS price_block,
-    ROUND(
-      CASE
-        WHEN p.ptf_try IS NULL OR COALESCE(s.smf_try, p.ptf_try) IS NULL
-        THEN NULL
-        ELSE GREATEST(p.ptf_try, COALESCE(s.smf_try, p.ptf_try))
-      END * 1.03,
-      4
-    -- DUY takas fiyatları (k=ℓ=0.03)
-    ) AS deficit_settlement_price,
-    ROUND(
-      CASE
-        WHEN p.ptf_try IS NULL OR COALESCE(s.smf_try, p.ptf_try) IS NULL
-        THEN NULL
-        ELSE LEAST(p.ptf_try, COALESCE(s.smf_try, p.ptf_try))
-      END * 0.97,
-      4
-    ) AS surplus_settlement_price,
+    -- Before 2026: +/- 3% in every hour. Same rule in src/settlement.py.
+    ROUND(CASE
+      WHEN p.date < DATE '2026-01-01' THEN GREATEST(p.ptf_try, s.smf_try) * 1.03
+      WHEN GREATEST(p.ptf_try, s.smf_try) >= r.price_cap THEN r.price_cap * 1.05 * (1 + r.k)
+      ELSE GREATEST(p.ptf_try, s.smf_try, r.v) * (1 + r.k)
+    END, 4) AS deficit_settlement_price,
+    ROUND(CASE
+      WHEN p.date < DATE '2026-01-01' THEN LEAST(p.ptf_try, s.smf_try) * 0.97
+      WHEN LEAST(p.ptf_try, s.smf_try) < r.v THEN -100 * (1 + r.l)
+      ELSE LEAST(p.ptf_try, s.smf_try) * (1 - r.l)
+    END, 4) AS surplus_settlement_price,
     -- Tavan yakınlığı — 4.500 TL/MWh (Nisan 2026+)
     ROUND(p.ptf_try / 4500.0 * 100.0, 2) AS cap_proximity_pct,
     (
@@ -65,6 +59,15 @@ WITH base AS (
   FROM {{ ref('stg_pricing') }} AS p
   LEFT JOIN {{ ref('stg_smf') }} AS s
     ON p.date = s.date AND p.hour = s.hour
+  LEFT JOIN {{ ref('stg_system_direction') }} AS d
+    ON p.date = d.date AND p.hour = d.hour
+  CROSS JOIN LATERAL (
+    SELECT
+      CASE WHEN d.system_direction = 'ENERGY_DEFICIT' THEN 0.06 ELSE 0.03 END AS k,
+      CASE WHEN d.system_direction = 'ENERGY_SURPLUS' THEN 0.06 ELSE 0.03 END AS l,
+      CASE WHEN p.date < DATE '2026-11-01' THEN 150 ELSE 100 END AS v,
+      CASE WHEN p.date < DATE '2026-04-04' THEN 3400 ELSE 4500 END AS price_cap
+  ) AS r
 )
 SELECT
   b.*,

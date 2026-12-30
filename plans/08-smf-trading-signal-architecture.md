@@ -20,6 +20,9 @@ implemented in `mart_imbalance_cost.sql`:
 - **Deficit** (produced/procured less than day-ahead commitment): pay `GREATEST(PTF, SMF) × 1.03`
 - **Surplus** (produced/procured more than day-ahead commitment): receive `LEAST(PTF, SMF) × 0.97`
 
+> **Updated 2026-12-30:** the ×1.03 / ×0.97 rule above ended on 2026-01-01. The article is DUY 110, the current rule is in
+> `src/settlement.py` and `mart_price_analysis.sql`, and `mart_imbalance_cost.sql` was deleted.
+
 This formula is *structurally* punitive in both directions — it's designed to discourage deviating from
 your day-ahead position, not to reward it. So the real trading question a BSP (Dengeden Sorumlu Grup)
 asks every hour isn't "will I profit from imbalance" — it's:

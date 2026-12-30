@@ -47,10 +47,10 @@ DIRECTION_FEATURE_COLS = [
     "hour_sin",
     "hour_cos",
 
-    # Day-ahead: price, load forecast, and how much of the available capacity it needs
+    # Day-ahead: price and load forecast. Load / available capacity is left out: EPİAŞ revises
+    # the capacity later and keeps only the last value, so history knew more than the live run.
     "ptf_try",
     "forecasted_load_mwh",
-    "capacity_utilization_ratio",
 
     # Change from the hour before and to the hour after (+0.8 points of accuracy 2h ahead)
     "ptf_ramp",

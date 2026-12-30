@@ -45,23 +45,6 @@ WITH targets AS (
     )
   GROUP BY
     hour
-), aic AS (
-  SELECT
-    date,
-    hour,
-    total_aic_mwh
-  FROM {{ ref('stg_aic') }}
-), aic_hourly_avg AS (
-  SELECT
-    hour,
-    AVG(total_aic_mwh) AS avg_aic_by_hour
-  FROM {{ ref('stg_aic') }}
-  WHERE
-    date >= (
-      CAST(CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Istanbul' AS DATE) - INTERVAL '14' DAY
-    )
-  GROUP BY
-    hour
 ), outages AS (
   SELECT
     date,
@@ -174,13 +157,6 @@ WITH targets AS (
     (
       t.forecasted_load_mwh - COALESCE(rf.forecasted_res_mwh, rha.avg_res_by_hour, 0)
     ) AS forecasted_residual_load_mwh,
-    CASE
-      WHEN COALESCE(a.total_aic_mwh, aha.avg_aic_by_hour) <> 0
-      THEN (
-        t.forecasted_load_mwh - COALESCE(rf.forecasted_res_mwh, rha.avg_res_by_hour, 0)
-      ) / COALESCE(a.total_aic_mwh, aha.avg_aic_by_hour)
-      ELSE NULL
-    END AS capacity_utilization_ratio,
     COALESCE(o.known_outage_mw, 0) AS known_outage_mw,
     sg.arbitrage_opportunity_score AS arb_score_lag24,
     st.yal_delivered_mwh AS yal_lag24,
@@ -204,10 +180,6 @@ WITH targets AS (
     ON rf.date = t.date AND rf.hour = t.hour
   LEFT JOIN res_forecast_hourly_avg AS rha
     ON rha.hour = t.hour
-  LEFT JOIN aic AS a
-    ON a.date = t.date AND a.hour = t.hour
-  LEFT JOIN aic_hourly_avg AS aha
-    ON aha.hour = t.hour
   LEFT JOIN outages AS o
     ON o.date = t.date AND o.hour = t.hour
   ASOF LEFT JOIN settled AS st
@@ -234,7 +206,6 @@ SELECT
   forecasted_load_mwh,
   forecasted_res_mwh,
   forecasted_residual_load_mwh,
-  capacity_utilization_ratio,
   known_outage_mw,
   arb_score_lag24,
   yal_lag24,

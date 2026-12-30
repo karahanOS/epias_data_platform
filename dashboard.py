@@ -24,6 +24,8 @@ from plotly.subplots import make_subplots
 import streamlit as st
 import duckdb
 
+from src.settlement import expected_settlement
+
 logger = logging.getLogger(__name__)
 
 # ── CONSTANTS ─────────────────────────────────────────────────────────────────
@@ -652,10 +654,10 @@ elif page == "⚖️ Fiyat Analizi":
                 name="Ort PTF", line=dict(color="#00d4ff", width=1.5)))
             fig_settle.add_trace(go.Scatter(
                 x=daily_settle["date"], y=daily_settle["deficit"],
-                name="Açık Takas (×1.03)", line=dict(color="#ef4444", width=1.5, dash="dot")))
+                name="Açık dengesizlik fiyatı", line=dict(color="#ef4444", width=1.5, dash="dot")))
             fig_settle.add_trace(go.Scatter(
                 x=daily_settle["date"], y=daily_settle["surplus"],
-                name="Fazla Takas (×0.97)", line=dict(color="#10b981", width=1.5, dash="dot")))
+                name="Fazla dengesizlik fiyatı", line=dict(color="#10b981", width=1.5, dash="dot")))
             fig_settle.add_hline(y=PTF_CAP_TRY, line_dash="dash", line_color="#f59e0b",
                 annotation_text=f"Tavan {PTF_CAP_TRY:,} TL", annotation_font_color="#f59e0b")
             dark(fig_settle, height=380,
@@ -1775,7 +1777,7 @@ elif page == "💰 Trading Sinyalleri":
     <div class='page-header'>
         <span class='badge'>ADR-08</span>
         <h1>Trading Sinyalleri — Beklenen Değer (EV) Motoru</h1>
-        <p>DUY Madde 28 uzlaştırma formülüne göre dengesizliği SMF'de bırakmak ile şimdi GİP'te
+        <p>DUY Madde 110 dengesizlik formülüne göre dengesizliği SMF'de bırakmak ile şimdi GİP'te
         kapatmak arasındaki beklenen maliyet/değer farkı — plans/08-smf-trading-signal-architecture.md</p>
     </div>""", unsafe_allow_html=True)
 
@@ -1785,27 +1787,6 @@ elif page == "💰 Trading Sinyalleri":
         "karşılaştırmasıdır (E[MAX(PTF,SMF)] ≥ MAX(PTF, E[SMF]) — belirsizlik göz ardı edilirse "
         "açık maliyeti olduğundan düşük görünür). Nihai karar her zaman bir insana aittir."
     )
-
-    # math.erf-based Gaussian E[max]/E[min] — deliberately NOT importing scipy
-    # here (dashboard's requirements.txt has no scipy/scikit-learn, same
-    # reasoning as the KPI section above on the SMF ML page).
-    import math as _math
-
-    def _norm_cdf(x):
-        return 0.5 * (1.0 + np.vectorize(_math.erf)(x / _math.sqrt(2.0)))
-
-    def _norm_pdf(x):
-        return np.exp(-0.5 * x * x) / _math.sqrt(2.0 * _math.pi)
-
-    def _expected_max(mu, sigma, a):
-        sigma = np.maximum(sigma, 1e-6)
-        d = (mu - a) / sigma
-        return a + sigma * _norm_pdf(d) + (mu - a) * _norm_cdf(d)
-
-    def _expected_min(mu, sigma, a):
-        return mu + a - _expected_max(mu, sigma, a)
-
-    DEFICIT_MULT, SURPLUS_MULT = 1.03, 0.97
 
     # ── BACKTEST PERFORMANCE (the gate — see ADR-08) ──────────────────────────
     st.markdown("### 🎯 Backtest — Sinyal vs Alternatif Stratejiler")
@@ -1839,9 +1820,9 @@ elif page == "💰 Trading Sinyalleri":
 
         c1, c2, c3, c4, c5 = st.columns(5)
         c1.metric("Backtest Kapsamı", f"{n_hours} saat / {n_days} gün")
-        c2.metric("Açık Edge (vs GİP'e her zaman kapat)", f"+{deficit_edge_trueup:,.0f} TL/MWh",
+        c2.metric("Açık Edge (vs GİP'e her zaman kapat)", f"{deficit_edge_trueup:+,.0f} TL/MWh",
                    help="Ortalama: sinyali izlemek, her saat GİP'te kapatmaktan ne kadar ucuza mal oluyor")
-        c3.metric("Fazla Edge (vs GİP'e her zaman sat)", f"+{surplus_edge_trueup:,.0f} TL/MWh",
+        c3.metric("Fazla Edge (vs GİP'e her zaman sat)", f"{surplus_edge_trueup:+,.0f} TL/MWh",
                    help="Ortalama: sinyali izlemek, her saat GİP'te satmaktan ne kadar fazla değer üretiyor")
         c4.metric("Açık — Mükemmel Öngörüye Uzaklık", f"{gap_to_perfect_deficit:,.0f} TL/MWh",
                    help="Sinyali izlediğimizde, saat başına ortalama ne kadar daha pahalıya mal oluyor — "
@@ -1853,7 +1834,7 @@ elif page == "💰 Trading Sinyalleri":
         st.caption(
             f"🟢 Win Rate (Açık): sinyal, GİP'e her zaman kapatmayı **{win_rate_deficit:.0f}%** günde geçti. "
             f"🟢 Win Rate (Fazla): **{win_rate_surplus:.0f}%** günde geçti. "
-            f"⚠️ GİP referansı gerçekleşen saatlik VWAP'tır — gerçek işlem maliyeti (spread/kayma) dahil değildir."
+            f"⚠️ GİP referansı, kontratın son işlem saatindeki VWAP'tır (tahminden sonra ulaşılabilen fiyat) — gerçek işlem maliyeti (spread/kayma) dahil değildir."
         )
 
         bt_col1, bt_col2 = st.columns(2)
@@ -1901,7 +1882,7 @@ elif page == "💰 Trading Sinyalleri":
     # ── LIVE SIGNAL ────────────────────────────────────────────────────────────
     st.markdown("### 🔮 Canlı Sinyal — Önümüzdeki Saatler")
     st.caption(
-        "⚠️ GİP referansı canlı bir teklif değildir — son 7 günün aynı saatinin ortalama GİP fiyatıdır "
+        "⚠️ GİP referansı canlı bir teklif değildir — son 7 günün aynı saatinin son işlem saatindeki ortalama GİP fiyatıdır "
         "(tipik seviye göstergesi). Gerçek anlık teklif akışı bu platforma henüz bağlı değil (bkz. ADR-08)."
     )
 
@@ -1915,7 +1896,7 @@ elif page == "💰 Trading Sinyalleri":
         LIMIT 24
     """)
     df_gip_typical = query(f"""
-        SELECT hour, AVG(gip_vwap_try) AS gip_typical_try
+        SELECT hour, AVG(gip_last_hour_vwap_try) AS gip_typical_try
         FROM {tbl('mart_gip_hourly_reference')}
         WHERE date >= CURRENT_DATE - INTERVAL 7 DAY
         GROUP BY hour
@@ -1938,16 +1919,10 @@ elif page == "💰 Trading Sinyalleri":
         sigma_map = dict(zip(df_sigma["predicted_direction"], df_sigma["sigma"]))
         df_live["sigma"] = df_live["predicted_direction"].map(sigma_map).fillna(overall_sigma)
 
-        mu = df_live["predicted_smf"].to_numpy(dtype=float)
-        sigma = df_live["sigma"].to_numpy(dtype=float)
-        ptf = df_live["ptf_try"].to_numpy(dtype=float)
-        e_max = _expected_max(mu, sigma, ptf)
-        e_min = _expected_min(mu, sigma, ptf)
-
-        df_live["ev_deficit_settle"] = e_max * DEFICIT_MULT
+        df_live["ev_deficit_settle"], df_live["ev_surplus_settle"] = expected_settlement(
+            df_live["ptf_try"], df_live["predicted_smf"], df_live["sigma"])
         df_live["signal_deficit"] = np.where(
             df_live["gip_typical_try"] < df_live["ev_deficit_settle"], "GİP'te Kapat", "SMF'de Bırak")
-        df_live["ev_surplus_settle"] = e_min * SURPLUS_MULT
         df_live["signal_surplus"] = np.where(
             df_live["gip_typical_try"] > df_live["ev_surplus_settle"], "GİP'te Sat", "SMF'de Bırak")
         df_live["confidence"] = direction_hit_rate(df_live)
