@@ -1,8 +1,8 @@
 """
-smf_inference.py — SMF Hourly Inference Job (direction model + GİP price rule)
+smf_inference.py — SMF Hourly Inference Job (direction model + price forests)
 ==============================================================
 Cadence : Hourly via Airflow — task_id: run_smf_inference
-Purpose : Load the direction model, predict every hour
+Purpose : Load the models, predict every hour
           that has become newly available since the last write (backtest path)
           plus every genuinely-future hour (forward path), write results to
           BigQuery. Mirrors ptf_inference.py's structure and rationale closely
@@ -15,10 +15,12 @@ import logging
 import os
 import joblib
 import duckdb
+import numpy as np
 import pandas as pd
 from datetime import datetime, timezone
 from config import MODEL_DIR, db
 from smf_features import build_smf_features, smf_from_gap, DIRECTION_FEATURE_COLS, DIRECTION_CLASSES
+from settlement import PRICE_CAP
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("SMFInference")
@@ -66,6 +68,12 @@ FORWARD_SNAPSHOT_TABLE = "gold_smf_forward_snapshot"
 # (see lead_hours_at_snapshot): do not mix the two when measuring accuracy.
 FORWARD_SNAPSHOT_LEAD_HOURS = 2
 
+# The price model beats the GİP price up to 12 hours ahead, not at 24. Its inputs age with
+# distance, so an 80% range needs wider tails further out: chosen on four 30-day periods,
+# it held 78-82% of the hours in four others.
+PRICE_MODEL_MAX_LEAD_HOURS = 12
+RANGE_TAIL_BY_LEAD = ([2, 4, 6, 12], [0.10, 0.08, 0.065, 0.05])
+
 # Same lookback as ptf_inference.py — 168 (rolling window) + a day's margin.
 LOOKBACK_HOURS = 204
 
@@ -82,7 +90,7 @@ def load_model() -> dict:
     if artifact["direction_features"] != DIRECTION_FEATURE_COLS:
         raise RuntimeError("This model was trained on other inputs. Retrain with smf_trainer.py.")
     logger.info("Model loaded.")
-    return artifact  # {"direction_model", "direction_classes", "direction_features"}
+    return artifact  # {"direction_model", "price_model", "direction_classes", "direction_features"}
 
 
 # ── FEATURE EXTRACTION ────────────────────────────────────────────────────────
@@ -220,17 +228,45 @@ def build_forward_inference_features(df: pd.DataFrame, direction_features: list)
     return batch
 
 
-def _predict(artifact: dict, X: pd.DataFrame) -> pd.DataFrame:
-    """Direction and its probabilities from the model; SMF = the GİP price, or
-    PTF where GİP has not traded yet (the missing gap arrives here as 0)."""
+def _predict(artifact: dict, X: pd.DataFrame, lead_hours) -> pd.DataFrame:
+    """Direction, its probabilities, SMF and its 80% range. Beyond PRICE_MODEL_MAX_LEAD_HOURS
+    SMF = the GİP price, or PTF where GİP has not traded yet (the missing gap arrives here
+    as 0), without a range. gip_rule_smf keeps that rule for every hour, as the benchmark
+    and for the trading signal."""
     proba = artifact["direction_model"].predict_proba(X)
     result = pd.DataFrame(proba, index=X.index, columns=_PROBA_COLS)
     result["predicted_direction"] = [artifact["direction_classes"][i] for i in proba.argmax(axis=1)]
-    result["predicted_smf"] = smf_from_gap(X["gip_ptf_gap"], X["ptf_try"])
+    result["gip_rule_smf"] = smf_from_gap(X["gip_ptf_gap"], X["ptf_try"])
+
+    lead_hours = np.broadcast_to(lead_hours, len(X))
+    tail = np.interp(lead_hours, *RANGE_TAIL_BY_LEAD)
+    gaps = artifact["price_model"].quantiles(X, proba, np.column_stack([tail, np.full(len(X), 0.5), 1 - tail]))
+    prices = np.clip(gaps + X[["ptf_try"]].to_numpy(), 0, PRICE_CAP)
+    near = lead_hours <= PRICE_MODEL_MAX_LEAD_HOURS
+    result["smf_low"], result["smf_high"] = np.where(near, prices[:, 0], np.nan), np.where(near, prices[:, 2], np.nan)
+    result["predicted_smf"] = np.where(near, prices[:, 1], result["gip_rule_smf"])
     return result
 
 
 # ── PREDICTION WRITER ─────────────────────────────────────────────────────────
+
+_PRICE_COLS = ["smf_low", "smf_high", "gip_rule_smf"]  # added 2026-12-30, NULL in older rows
+
+
+def prepare_tables() -> None:
+    """Runs before any prediction: the trading signal reads the new columns even when no row was written."""
+    with db() as con:
+        for table, ddl in ((PREDICTIONS_TABLE, _PREDICTIONS_DDL), (FORWARD_PREDICTIONS_TABLE, _PREDICTIONS_DDL),
+                           (FORWARD_SNAPSHOT_TABLE, _FORWARD_SNAPSHOT_DDL)):
+            con.execute(f"CREATE TABLE IF NOT EXISTS {table} ({ddl})")
+            for col in _PRICE_COLS:
+                con.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {col} DOUBLE")
+
+
+def _price_values(row: pd.Series) -> str:
+    return ", ".join(f"CAST({'NULL' if pd.isna(row[c]) else round(float(row[c]), 4)} AS DOUBLE) AS {c}"
+                     for c in _PRICE_COLS)
+
 
 _PREDICTIONS_DDL = """
     predicted_date DATE NOT NULL, hour INTEGER NOT NULL, predicted_smf DOUBLE NOT NULL,
@@ -265,6 +301,7 @@ def write_prediction(predicted_date: pd.Timestamp, row: pd.Series,
                 DATE '{date_str}'          AS predicted_date,
                 {int(hour)}                 AS hour,
                 {smf_rounded}                AS predicted_smf,
+                {_price_values(row)},
                 '{direction}'                AS predicted_direction,
                 {p_deficit}                  AS proba_energy_deficit,
                 {p_surplus}                  AS proba_energy_surplus,
@@ -275,6 +312,9 @@ def write_prediction(predicted_date: pd.Timestamp, row: pd.Series,
         WHEN MATCHED THEN
             UPDATE SET
                 predicted_smf        = S.predicted_smf,
+                smf_low              = S.smf_low,
+                smf_high             = S.smf_high,
+                gip_rule_smf         = S.gip_rule_smf,
                 predicted_direction  = S.predicted_direction,
                 proba_energy_deficit = S.proba_energy_deficit,
                 proba_energy_surplus = S.proba_energy_surplus,
@@ -282,13 +322,14 @@ def write_prediction(predicted_date: pd.Timestamp, row: pd.Series,
                 predicted_at         = S.predicted_at
         WHEN NOT MATCHED THEN
             INSERT (predicted_date, hour, predicted_smf, predicted_direction,
-                    proba_energy_deficit, proba_energy_surplus, proba_in_balance, predicted_at)
+                    proba_energy_deficit, proba_energy_surplus, proba_in_balance, predicted_at,
+                    smf_low, smf_high, gip_rule_smf)
             VALUES (S.predicted_date, S.hour, S.predicted_smf, S.predicted_direction,
-                    S.proba_energy_deficit, S.proba_energy_surplus, S.proba_in_balance, S.predicted_at)
+                    S.proba_energy_deficit, S.proba_energy_surplus, S.proba_in_balance, S.predicted_at,
+                    S.smf_low, S.smf_high, S.gip_rule_smf)
     """
 
     with db() as con:
-        con.execute(f"CREATE TABLE IF NOT EXISTS {table} ({_PREDICTIONS_DDL})")
         con.execute(merge_sql)
 
     logger.info(f"Prediction upserted [{table}] — {date_str} hour={hour} "
@@ -334,6 +375,7 @@ def write_fixed_horizon_snapshot(predicted_date: pd.Timestamp, row: pd.Series,
                 DATE '{date_str}'          AS predicted_date,
                 {int(hour)}                 AS hour,
                 {smf_rounded}                AS predicted_smf,
+                {_price_values(row)},
                 '{direction}'                AS predicted_direction,
                 {p_deficit}                  AS proba_energy_deficit,
                 {p_surplus}                  AS proba_energy_surplus,
@@ -345,13 +387,13 @@ def write_fixed_horizon_snapshot(predicted_date: pd.Timestamp, row: pd.Series,
         WHEN NOT MATCHED THEN
             INSERT (predicted_date, hour, predicted_smf, predicted_direction,
                     proba_energy_deficit, proba_energy_surplus, proba_in_balance,
-                    lead_hours_at_snapshot, snapshotted_at)
+                    lead_hours_at_snapshot, snapshotted_at, smf_low, smf_high, gip_rule_smf)
             VALUES (S.predicted_date, S.hour, S.predicted_smf, S.predicted_direction,
                     S.proba_energy_deficit, S.proba_energy_surplus, S.proba_in_balance,
-                    S.lead_hours_at_snapshot, S.snapshotted_at)
+                    S.lead_hours_at_snapshot, S.snapshotted_at,
+                    S.smf_low, S.smf_high, S.gip_rule_smf)
     """
     with db() as con:
-        con.execute(f"CREATE TABLE IF NOT EXISTS {FORWARD_SNAPSHOT_TABLE} ({_FORWARD_SNAPSHOT_DDL})")
         inserted = con.execute(merge_sql).fetchone()[0]
 
     if inserted:
@@ -391,7 +433,7 @@ def run_backtest_inference(artifact: dict) -> int:
         logger.info("Backtest inference: no new settled hours to predict.")
         return 0
 
-    predictions = _predict(artifact, X_batch)
+    predictions = _predict(artifact, X_batch, lead_hours=2)  # their inputs are as known 2 hours before
     for ts, row in predictions.iterrows():
         write_prediction(predicted_date=ts, row=row, table=PREDICTIONS_TABLE)
 
@@ -445,7 +487,6 @@ def run_forward_forecast(artifact: dict) -> int:
     if X_batch.empty:
         return 0
 
-    predictions = _predict(artifact, X_batch)
     # Anchored to wall-clock now, NOT S (last real-published SMF hour) — see
     # FORWARD_SNAPSHOT_LEAD_HOURS's 2026-08-21 comment above for why the S
     # anchor (tried earlier the same day) was wrong: real trading happens
@@ -453,10 +494,11 @@ def run_forward_forecast(artifact: dict) -> int:
     # freeze boundary needs to track wall-clock time, not the data pipeline's
     # own publish lag.
     anchor_ts = pd.Timestamp.now(tz="UTC").tz_localize(None)
-    for ts, row in predictions.iterrows():
+    leads = (X_batch.index - anchor_ts) / pd.Timedelta(hours=1)
+    predictions = _predict(artifact, X_batch, leads)
+    for (ts, row), lead_hours in zip(predictions.iterrows(), leads):
         write_prediction(predicted_date=ts, row=row, table=FORWARD_PREDICTIONS_TABLE)
 
-        lead_hours = (ts - anchor_ts) / pd.Timedelta(hours=1)
         if lead_hours <= FORWARD_SNAPSHOT_LEAD_HOURS:
             write_fixed_horizon_snapshot(predicted_date=ts, row=row, lead_hours=lead_hours)
 
@@ -466,6 +508,7 @@ def run_forward_forecast(artifact: dict) -> int:
 
 def run():
     artifact = load_model()
+    prepare_tables()
 
     n_backtest = run_backtest_inference(artifact)
     n_forward  = run_forward_forecast(artifact)

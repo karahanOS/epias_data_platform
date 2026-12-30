@@ -1,14 +1,13 @@
 """
-smf_trainer.py — SMF Training Job (system direction classifier)
+smf_trainer.py — SMF Training Job (system direction classifier + price forests)
 ================================================================
 Cadence : Weekly via Airflow — task_id: train_smf_model
 Purpose : Full retraining on all historical data. Saves model artifact to LAKE_ROOT/models.
 Runtime : about a minute on the laptop.
 
-CatBoost predicts system_direction. SMF itself has no model: smf_inference.py uses
-the GİP price, or PTF before GİP trades. An XGBoost price model was removed on
-2026-12-30: over five 30-day periods its error was 729 TL against 716 for that rule
-2 hours ahead, and the two were level at 6, 12 and 24 hours.
+CatBoost predicts system_direction; smf_price.py turns its chances into a price and a
+range. Over ten 30-day periods, 2 hours ahead, that price was 679 TL off against 746 for
+"SMF = GİP price", better in all ten. The gain is 41 TL at 6 hours, 26 at 12, none at 24.
 
 The classifier was XGBoost until 2026-08-16, when a direct comparison against
 CatBoost/LightGBM/Random Forest (src/smf_direction_model_comparison.py) showed
@@ -32,8 +31,9 @@ from config import MODEL_DIR, db
 from smf_features import (
     build_smf_features, DIRECTION_FEATURE_COLS, DIRECTION_CLASSES,
     BlendedDirectionClassifier, OrdinalDirectionClassifier,
-    ORDINAL_RANK,
+    ORDINAL_RANK, smf_from_gap,
 )
+from smf_price import GapForest
 
 warnings.filterwarnings("ignore")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
@@ -275,7 +275,7 @@ def _ordinal_binary_classifier(params: dict) -> CatBoostClassifier:
 
 
 def train_direction_classifier(df: pd.DataFrame) -> tuple:
-    """Returns (final_model, features, importance_df, accuracy_metrics).
+    """Returns (final_model, price_model, features, importance_df, accuracy_metrics).
     Architecture controlled by DIRECTION_ARCHITECTURE ("plain" |
     "blend" | "ordinal") — see that constant's comment above."""
     features = DIRECTION_FEATURE_COLS  # a missing column must fail, not be dropped silently
@@ -370,11 +370,20 @@ def train_direction_classifier(df: pd.DataFrame) -> tuple:
     if DIRECTION_ARCHITECTURE == "plain":
         final_model.fit(_to_float(X), y, sample_weight=sample_weight)
 
+    # Same test month for the price, against "SMF = GİP price".
+    gap = df["smf_try"] - df["ptf_try"]
+    price_model = GapForest().fit(_to_float(X_train), y_train, gap[train_mask], w_train)
+    median = price_model.quantiles(_to_float(X_test), test_proba, np.full((len(X_test), 1), 0.5))[:, 0]
+    rule = smf_from_gap(X_test["gip_ptf_gap"].fillna(0), X_test["ptf_try"]) - X_test["ptf_try"]
+    logger.info(f"Price, last 30 days: error {(gap[test_mask] - median).abs().mean():.0f} TL | "
+                f"GİP price rule {(gap[test_mask] - rule).abs().mean():.0f} TL")
+    price_model.fit(_to_float(X), y, gap, sample_weight)
+
     metrics = {
         "accuracy": acc, "naive_accuracy": naive_acc, "blend_alpha": alpha,
         "severe_miss_rate": severe_miss_rate,
     }
-    return final_model, features, imp_df, metrics
+    return final_model, price_model, features, imp_df, metrics
 
 
 # ── ARTIFACT WRITE ────────────────────────────────────────────────────────────
@@ -402,7 +411,7 @@ def run():
 
     df_engineered = engineer_features(df_raw)
 
-    direction_model, direction_features, direction_imp, direction_metrics = \
+    direction_model, price_model, direction_features, direction_imp, direction_metrics = \
         train_direction_classifier(df_engineered)
 
     logger.info(
@@ -413,6 +422,7 @@ def run():
     MODEL_DIR.mkdir(parents=True, exist_ok=True)
     artifact = {
         "direction_model":    direction_model,
+        "price_model":        price_model,
         "direction_classes":  DIRECTION_CLASSES,
         "direction_features": direction_features,
     }

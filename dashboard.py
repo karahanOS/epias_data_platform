@@ -10,7 +10,7 @@ Sayfalar:
   4. 📊 GÖP Piyasa Hacimleri     — mart_gop_volume_analysis + mart_merit_order
   5. 🔋 Arz-Talep & Residual Yük — mart_supply_demand + mart_forecasted_residual_load + mart_ptf_drivers
   6. 🚨 Arz Şoku & Risk          — mart_supply_shock_index
-  7. 🔋 SMF Tahmin & ML          — mart_smf_lag_features + gold_smf_predictions (yön modeli + GİP fiyatı)
+  7. 🔋 SMF Tahmin & ML          — mart_smf_lag_features + gold_smf_predictions (yön + fiyat modeli)
 """
 
 import decimal as _decimal
@@ -1262,14 +1262,14 @@ elif page == "🚨 Arz Şoku & Risk":
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# PAGE 7 — SMF TAHMİN & ML (yön sınıflandırıcı + GİP fiyatı kuralı)
+# PAGE 7 — SMF TAHMİN & ML (yön + fiyat modeli)
 # ══════════════════════════════════════════════════════════════════════════════
 elif page == "🔋 SMF Tahmin & ML":
     st.markdown("""
     <div class='page-header'>
         <span class='badge'>ML</span>
         <h1>SMF Tahmini — Sistem Yönü + Fiyat</h1>
-        <p>Yön: CatBoost modeli · Fiyat: GİP fiyatı, işlem yoksa PTF · backtesting, 8h/24h/168h lag korelasyonları ve feature importance</p>
+        <p>Yön: CatBoost modeli · Fiyat: 12 saate kadar model ve %80 aralık, sonrası GİP fiyatı · backtesting, 8h/24h/168h lag korelasyonları ve feature importance</p>
     </div>""", unsafe_allow_html=True)
 
     df_lag = query(f"""
@@ -1285,7 +1285,7 @@ elif page == "🔋 SMF Tahmin & ML":
     # where the price is already settled, purely to measure accuracy against
     # ground truth. It can never contain a genuinely future prediction.
     df_pred = query(f"""
-        SELECT predicted_date, hour, predicted_smf, predicted_direction,
+        SELECT predicted_date, hour, predicted_smf, smf_low, smf_high, gip_rule_smf, predicted_direction,
                proba_energy_deficit, proba_energy_surplus, proba_in_balance
         FROM {tbl('gold_smf_predictions')}
         WHERE predicted_date >= CURRENT_DATE - INTERVAL 90 DAY
@@ -1372,6 +1372,8 @@ elif page == "🔋 SMF Tahmin & ML":
             -- value instead of dropping it — that's the actual point of a
             -- forecast-vs-actual comparison.
             COALESCE(sn.snapshot_value, lv.live_value) AS predicted_value,
+            CASE WHEN sn.snapshot_value IS NOT NULL THEN sn.smf_low ELSE lv.smf_low END AS smf_low,
+            CASE WHEN sn.snapshot_value IS NOT NULL THEN sn.smf_high ELSE lv.smf_high END AS smf_high,
             COALESCE(sn.predicted_direction, lv.predicted_direction) AS predicted_direction,
             COALESCE(sn.proba_energy_deficit, lv.proba_energy_deficit) AS proba_energy_deficit,
             COALESCE(sn.proba_energy_surplus, lv.proba_energy_surplus) AS proba_energy_surplus,
@@ -1487,6 +1489,11 @@ elif page == "🔋 SMF Tahmin & ML":
                 hovertemplate="%{x|%d %b %H:%M}<br>%{y:,.0f} TL/MWh<extra></extra>",
             ))
         if not df_pred_line.empty:
+            for _col, _fill in [("smf_high", None), ("smf_low", "tonexty")]:
+                fig_fwd.add_trace(go.Scatter(
+                    x=df_pred_line["datetime"], y=df_pred_line[_col], mode="lines", line=dict(width=0),
+                    fill=_fill, fillcolor="rgba(255,107,53,0.15)", name="%80 aralık", showlegend=_fill is not None,
+                    hovertemplate=("Üst" if _fill is None else "Alt") + " sınır: %{y:,.0f} TL/MWh<extra></extra>"))
             # One continuous predicted line across the whole window — sourced
             # from the frozen next-hour snapshot where it exists (can't change
             # anymore), the live forward table otherwise (still updates run
@@ -1498,7 +1505,7 @@ elif page == "🔋 SMF Tahmin & ML":
             fig_fwd.add_trace(go.Scatter(
                 x=df_pred_line["datetime"], y=df_pred_line["predicted_value"],
                 mode="lines+markers",
-                name="Tahmin (GİP fiyatı, yoksa PTF)",
+                name="Tahmin",
                 line=dict(color="#ff6b35", width=2.5, dash="dash"),
                 marker=dict(
                     size=7,
@@ -1531,7 +1538,9 @@ elif page == "🔋 SMF Tahmin & ML":
         st.caption(
             f"🔵 {len(df_real_line)} saat gerçekleşen SMF — tahmin değil. "
             f"🟠 {len(df_pred_frozen)} saat sabit tahmin (sonraki 2 saat ya da daha önce geçmiş, artık değişmez). "
-            f"🟡 {len(df_pred_live)} saat canlı tahmin (2+ saat sonrası, henüz değişebilir)."
+            f"🟡 {len(df_pred_live)} saat canlı tahmin (2+ saat sonrası, henüz değişebilir). "
+            "Gölgeli alan %80 aralıktır: gerçek SMF'nin on saatin sekizinde içinde kalması beklenir. "
+            "12 saatten uzak saatlerde tahmin GİP fiyatıdır (işlem yoksa PTF) ve aralık verilmez."
         )
 
     if not df_pred_line.empty:
@@ -1623,6 +1632,16 @@ elif page == "🔋 SMF Tahmin & ML":
             cm5.metric("Bias", f"{bias:+,.2f} TL/MWh")
             cm6.metric("Yön Doğruluğu", f"%{direction_acc*100:.1f}",
                        help="Yön modelinin tahmin ettiği sistem yönü (Açık/Fazla/Dengede) gerçekleşenle eşleşme oranı")
+
+            _with_range = merged.dropna(subset=["smf_low"])
+            if not _with_range.empty:
+                _err_model, _err_rule = ((_with_range["smf_try"] - _with_range[c]).abs().mean()
+                                         for c in ("predicted_smf", "gip_rule_smf"))
+                st.caption(
+                    f"Fiyat modeli ({len(_with_range)} saat): ortalama hata {_err_model:,.0f} TL, GİP fiyatı kuralı "
+                    f"{_err_rule:,.0f} TL. %80 aralık gerçekte "
+                    f"%{_with_range['smf_try'].between(_with_range['smf_low'], _with_range['smf_high']).mean()*100:.0f} tuttu. "
+                    "Daha eski satırlar GİP fiyatı kuralıyla üretildi.")
 
             # ── Yön Sınıflandırıcı Metrikleri (Precision / Recall / F1 / AUC) ──
             # Macro-averaged (3 sınıfın eşit ağırlıklı ortalaması) — bir azınlık
@@ -1724,7 +1743,7 @@ elif page == "🔋 SMF Tahmin & ML":
                 name="Gerçekleşen", line=dict(color="#00d4ff", width=1.5),
                 connectgaps=False))
             fig4.add_trace(go.Scatter(x=sample.index, y=sample["predicted_smf"],
-                name="Tahmin (GİP fiyatı, yoksa PTF)", line=dict(color="#ff6b35", width=1.5, dash="dash"),
+                name="Tahmin", line=dict(color="#ff6b35", width=1.5, dash="dash"),
                 connectgaps=False))
             dark(fig4, height=420, title="Son 7 Günlük Saatlik Backtesting",
                  yaxis=dict(title="TL/MWh", gridcolor="rgba(255,255,255,0.05)"),
@@ -1887,7 +1906,7 @@ elif page == "💰 Trading Sinyalleri":
     )
 
     df_fwd = query(f"""
-        SELECT f.predicted_date AS date, f.hour, f.predicted_smf, f.predicted_direction,
+        SELECT f.predicted_date AS date, f.hour, COALESCE(f.gip_rule_smf, f.predicted_smf) AS predicted_smf, f.predicted_direction,
                f.proba_energy_deficit, f.proba_energy_surplus, f.proba_in_balance,
                p.ptf_try
         FROM {tbl('gold_smf_forward_predictions')} f
@@ -1932,13 +1951,13 @@ elif page == "💰 Trading Sinyalleri":
         df_disp["Yön"] = direction_label(df_disp)
         df_disp["Güven"] = (df_disp["confidence"] * 100).round(0).astype(int).astype(str) + "%"
         df_disp["PTF"] = df_disp["ptf_try"].round(0)
-        df_disp["Tahmini SMF"] = df_disp["predicted_smf"].round(0)
+        df_disp["SMF (GİP kuralı)"] = df_disp["predicted_smf"].round(0)
         df_disp["GİP (tipik)"] = df_disp["gip_typical_try"].round(0)
         df_disp["Sinyal (Açıksan)"] = df_disp["signal_deficit"]
         df_disp["Sinyal (Fazlaysan)"] = df_disp["signal_surplus"]
 
         st.dataframe(
-            df_disp[["Saat", "Yön", "Güven", "PTF", "Tahmini SMF", "GİP (tipik)",
+            df_disp[["Saat", "Yön", "Güven", "PTF", "SMF (GİP kuralı)", "GİP (tipik)",
                      "Sinyal (Açıksan)", "Sinyal (Fazlaysan)"]],
             use_container_width=True, hide_index=True,
         )

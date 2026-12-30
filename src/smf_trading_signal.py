@@ -51,7 +51,7 @@ def load_residual_sigma() -> pd.Series:
     currently-corrected, complete settlement history (see the SMF Silver
     gap fixes earlier this session)."""
     q = """
-        SELECT p.predicted_direction, p.predicted_smf, s.smf_try
+        SELECT p.predicted_direction, COALESCE(p.gip_rule_smf, p.predicted_smf) AS predicted_smf, s.smf_try
         FROM gold_smf_predictions p
         JOIN stg_smf s
           ON s.date = p.predicted_date AND s.hour = p.hour
@@ -82,7 +82,8 @@ def load_backtest_frame() -> pd.DataFrame:
     q = """
         SELECT
             p.predicted_date AS date, p.hour,
-            p.predicted_smf, p.predicted_direction,
+            -- The GİP rule, not the price model: no price forecast has beaten always closing in GİP.
+            COALESCE(p.gip_rule_smf, p.predicted_smf) AS predicted_smf, p.predicted_direction,
             s.smf_try AS actual_smf,
             pr.ptf_try,
             g.gip_last_hour_vwap_try AS gip_vwap_try,  -- the price still to be had after the forecast
