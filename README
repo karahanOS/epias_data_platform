@@ -1,6 +1,6 @@
 # ⚡ EPIAŞ Veri Entegrasyon ve Analiz Platformu
 
-Türkiye elektrik piyasası verilerini uçtan uca işleyen, üretim ortamına hazır (GCE üzerinde canlı çalışan) bir veri mühendisliği projesi.
+Türkiye elektrik piyasası verilerini uçtan uca işleyen, Docker Compose ile tek makinede çalışan bir veri mühendisliği ve araştırma projesi. Veri ambarı DuckDB'dir; bulut hizmeti olarak yalnızca dashboard kullanılır.
 
 **[📁 Veri Kaynağı: EPIAŞ Şeffaflık Platformu](https://seffaflik.epias.com.tr/)** | **[📊 Dashboard: Enerji Analitiği (Streamlit)](https://epiasdataplatform.streamlit.app/)**
 
@@ -11,44 +11,25 @@ Türkiye elektrik piyasası verilerini uçtan uca işleyen, üretim ortamına ha
 EPIAŞ API & Open-Meteo (Hava Durumu) API & TCMB EVDS (Döviz Kuru)
     │
     ▼
-┌─────────────────────────────────────────────────────────────┐
-│         Apache Airflow (GCE VM, Docker Compose ile)          │
-│   Saatlik medallion pipeline + ayrı ML/backfill DAG'ları     │
-└─────────────────────────┬─────────────────────────────────────┘
-                          │
-                          ▼
-              ┌───────────────────────┐
-              │   Google Cloud Storage │
-              │   🥉 Bronze Katman     │
-              │   Ham Parquet dosyalar │
-              └───────────┬───────────┘
-                          │
-                          ▼
-              ┌───────────────────────────────┐
-              │   Dataproc Serverless          │
-              │   🥈 Silver Katman              │
-              │   Pool'lanmış Spark batch'leri  │
-              │   (DataprocCreateBatchOperator) │
-              └───────────┬───────────────────┘
-                          │
-                          ▼
-              ┌───────────────────────┐
-              │    Google BigQuery     │
-              │  External tablolar +   │
-              │  dbt build (staging/   │
-              │  marts, --fail-fast)   │
-              │   🥇 Gold Katman        │
-              └───────────┬───────────┘
-                          │
-              ┌───────────┴────────────┐
-              ▼                        ▼
-    ┌───────────────────┐    ┌──────────────────────┐
-    │  SMF Tahminleme    │    │      Streamlit        │
-    │  CatBoost (yön)    │───▶│      Dashboard        │
-    │  Eğitim: haftalık  │    │   (dashboard.py)      │
-    │  Inference: saatlik│    │  Streamlit Community  │
-    │  + Trading Sinyali │    │  Cloud                │
-    └───────────────────┘    └──────────────────────┘
+┌──────────────────────────────────────────────────────────────┐
+│  Apache Airflow (Docker Compose, LocalExecutor + Postgres)   │
+│                                                              │
+│  🥉 Bronze   lake/bronze/   ham Parquet dosyaları            │
+│      │  src/silver.py (DuckDB)                               │
+│      ▼                                                       │
+│  🥈 Silver   lake/silver/   gün bazında bölünmüş Parquet     │
+│      │  dbt-duckdb (staging → marts, --fail-fast)            │
+│      ▼                                                       │
+│  🥇 Gold     lake/epias.duckdb                               │
+│      │                                                       │
+│      ├──▶ SMF tahmini: yön (CatBoost) + fiyat ve %80 aralık  │
+│      │    eğitim haftalık, tahmin her saatlik build sonrası  │
+│      ▼                                                       │
+│  src/publish_dashboard.py → DASHBOARD_DATA (R2 ya da klasör) │
+└──────────────────────────────┬───────────────────────────────┘
+                               ▼
+              Streamlit dashboard (dashboard.py)
+              yayımlanan Parquet'leri bellekteki DuckDB'ye yükler
 
 Hata durumunda: Airflow, Gmail SMTP üzerinden `mehmetkarahanc@gmail.com` adresine e-posta ile uyarı gönderir (ADR-0004).
 
@@ -56,41 +37,41 @@ Hata durumunda: Airflow, Gmail SMTP üzerinden `mehmetkarahanc@gmail.com` adresi
 
 ## 🛰️ Veri Akışı (Pipeline)
 
-1. **Ingestion (Bronze):** `src/epias_client.py`, `src/weather_client.py` ve `src/fx_client.py` ile veriler çekilir; ana DAG (`dags/epias_dag.py`, DAG id: `epias_medallion_pipeline_v3`) **saatlik** (`schedule_interval="10 * * * *"`) çalışarak GCS'e (`gs://epias-data-lake/bronze/...`) ham Parquet olarak yazar. Kaynak tanımlarının tek doğrusu `dags/epias_sources.py`'dir (method, GCS yolu, backfill/daily uygunluğu).
-2. **Transformation (Silver):** Silver katmanı artık container içinde çalışan Spark yerine **Dataproc Serverless** üzerinde çalışıyor (`DataprocCreateBatchOperator`, ADR-0002). Kaynaklar `DATAPROC_POOL_SIZE=2` grup halinde konsolide ediliyor (ADR-0003) — cold-start maliyetini (~3-4 dk) 24 kez yerine 2 kez ödemek için.
-3. **Warehouse (Gold):** Silver veriler BigQuery'e köprülenir (`src/load_to_bigquery.py`) ve `epias_dbt/` altındaki dbt modelleri `dbt build --fail-fast` ile staging → marts katmanlarını üretir; hatalı bir model, üzerine kurulu mart'ların o saat build edilmesini durdurur (ADR-0004).
-4. **SMF Tahminleme (ML):** Sistem Marjinal Fiyatı (SMF) için iki çıktı üretilir. Sistem yönünü (`system_direction`: enerji açığı/fazlası) bir `CatBoostClassifier` tahmin eder. Fiyat tahmini için model yoktur: o anki GİP fiyatı, henüz işlem yoksa PTF kullanılır (XGBoost fiyat modeli bu kuralı geçemediği için 2026-12-30'da kaldırıldı).
-   - `dags/epias_smf_training_weekly.py` (`epias_smf_training_weekly`, pazartesi 04:00 UTC): `src/smf_trainer.py` ile sabit ayarlarla tam yeniden eğitim (yaklaşık 1 dakika); model artifact'ı GCS'e yazılır.
-   - `dags/smf_inference_dag.py` (`smf_hourly_inference`, saatlik): `src/smf_inference.py` GCS'ten modeli yükler; backtest (`gold_smf_predictions`), ileriye dönük tahmin (`gold_smf_forward_predictions`) ve sabit 7 saat öncesi snapshot'ı (`gold_smf_forward_snapshot_7h`) BigQuery'e yazar. Feature'lar `src/smf_features.py` ve `mart_smf_lag_features` / `mart_smf_forward_features` mart'larından gelir.
-   - `src/smf_trading_signal.py` (ADR-08): DUY Madde 28 dengesizlik formülü altında (açık: `GREATEST(PTF,SMF)×1.03`, fazla: `LEAST(PTF,SMF)×0.97`) "GİP'te şimdi kapat" ile "SMF'de dengesizliği kabul et" arasındaki beklenen maliyeti, tahmin belirsizliğini de hesaba katarak (Jensen eşitsizliği) saatlik olarak hesaplar. Bu bir **karar destek** sistemidir; emir iletmez.
-   - Doğrulama araçları: `src/smf_walk_forward.py`, `src/smf_direction_model_comparison.py`; sonuçları `models/*.csv` altındadır (ADR-09: önce doğrula, sonra iterasyon yap — persistence/GİP-GÖP spread/blend denemeleri net fayda göstermediği için devreye alınmadı).
+1. **Ingestion (Bronze):** `src/epias_client.py`, `src/weather_client.py` ve `src/fx_client.py` ile veriler çekilir ve `lake/bronze/` altına ham Parquet olarak yazılır. `dags/epias_dag.py` iki DAG üretir: `epias_medallion_pipeline_v3` (saatlik, her saat :10'da, SMF tahmininin ihtiyaç duyduğu kaynaklar) ve `epias_daily_pipeline` (günlük 03:30 UTC, diğer kaynaklar, hava durumu ve döviz; tam dbt build). Kaynak tanımlarının tek doğrusu `dags/epias_sources.py`'dir.
+2. **Transformation (Silver):** `src/silver.py`, Bronze dosyalarını DuckDB ile temizleyip `lake/silver/` altına yazar. Eski PySpark job'larının ve Dataproc Serverless'in yerini aldı.
+3. **Warehouse (Gold):** `epias_dbt/` altındaki modeller dbt-duckdb ile `lake/epias.duckdb` dosyasında kurulur. `dbt build --fail-fast`, hatalı bir modelin üzerine kurulu mart'ların o çalışmada build edilmesini durdurur (ADR-0004). DuckDB'ye aynı anda tek süreç yazabildiği için yazan görevler tek slotluk `lake` pool'unda çalışır.
+4. **SMF Tahminleme (ML):** Sistem Marjinal Fiyatı (SMF) için yön ve fiyat tahmini üretilir. Sistem yönünü (`system_direction`: enerji açığı/fazlası/denge) bir `CatBoostClassifier` tahmin eder. `src/smf_price.py`, yön olasılıklarını benzer geçmiş saatlerdeki SMF–PTF farklarıyla birleştirerek 12 saat ilerisine kadar fiyat ve %80 aralık verir. Daha uzak saatlerde tahmin GİP fiyatıdır, işlem yoksa PTF'dir.
+   - `dags/epias_smf_training_weekly.py` (`epias_smf_training_weekly`, pazartesi 04:00 UTC): `src/smf_trainer.py` ile sabit ayarlarla tam yeniden eğitim; model `lake/models/` altına yazılır.
+   - `dags/smf_inference_dag.py` (`smf_hourly_inference`): her saatlik dbt build'inin ardından çalışır. Backtest (`gold_smf_predictions`), ileriye dönük tahmin (`gold_smf_forward_predictions`) ve teslimden en fazla 2 saat önce dondurulan tahminleri (`gold_smf_forward_snapshot`) yazar. Feature'lar `src/smf_features.py`, `mart_smf_lag_features` (eğitim) ve `mart_smf_forward_features` (tahmin) üzerinden gelir.
+   - `src/smf_trading_signal.py` (ADR-08): "GİP'te şimdi kapat" ile "dengesizliği kabul et" seçeneklerinin beklenen maliyetini, tahmin belirsizliğini de hesaba katarak karşılaştırır. Dengesizlik fiyatları `src/settlement.py`'dedir (DUY m.110; 2026'dan itibaren k ve l sistem yönüne bağlıdır). Bu bir **karar destek** çıktısıdır; emir iletmez ve "her zaman GİP'te kapat" kuralına karşı üstünlüğü gösterilmemiştir.
+   - Doğrulama araçları: `src/smf_walk_forward.py`, `src/smf_direction_model_comparison.py` (ADR-09).
 5. **Şirket Bazlı GÖP Aktivitesi:** `dags/epias_gop_company_activity_dag.py` (`epias_gop_company_activity_daily`, günlük 11:30 UTC) her organizasyon için ayrı istek gerektirdiği (~1600 org, ~20 dk) için saatlik ana DAG'a konmadı (ADR-0007).
-6. **Backfill & Pilot:** `dags/epias_backfill_dag.py` (`epias_historical_backfill`, sadece manuel tetik) geçmiş veriyi günlük parçalar halinde doldurur (API bazı kaynaklarda haftalık istekleri sessizce tek güne kırptığı için gün-gün backfill zorunlu); `dags/epias_dataproc_pilot_dag.py` Dataproc Serverless geçişinin pilot/test DAG'ıdır. `src/silver_lookback_fix.py` geç güncellenen kayıtlar (ör. outages UMM/Arıza) için Silver'da lookback düzeltmesi yapar.
-7. **Analytics:** `src/data_quality_check.py` veri kalitesi kontrollerini çalıştırır (ayrıca dbt testleri her staging modeli için de var); Streamlit dashboard'u (`dashboard.py`, 2000+ satır, 14 sayfa — Executive Summary, Fiyat Analizi, GÖP/GİP/KGÜP analizleri, Arz-Talep, **SMF Tahmin & ML**, **Trading Sinyalleri**, Vardiya Optimizasyonu vb.) BigQuery `epias_gold` dataset'ini sorgulayarak yönetici özeti sunar.
+6. **Backfill:** `dags/epias_backfill_dag.py` (`epias_historical_backfill`, sadece manuel tetik) geçmiş veriyi günlük parçalar halinde doldurur. Makinenin kapalı kaldığı yakın tarihli günler için `scripts/fill_gap.py` tercih edilir. `src/silver_lookback_fix.py` dünkü geç güncellenen kayıtları yeniden çeker.
+7. **Analytics:** `src/data_quality_check.py` veri kalitesi kontrollerini çalıştırır (ayrıca dbt testleri her staging modeli için de var); Streamlit dashboard'u (`dashboard.py`, 2000+ satır, 14 sayfa — Executive Summary, Fiyat Analizi, GÖP/GİP/KGÜP analizleri, Arz-Talep, **SMF Tahmin & ML**, **Trading Sinyalleri**, Vardiya Optimizasyonu vb.) `src/publish_dashboard.py`'nin yayımladığı Parquet dosyalarını okur.
 
 ---
 
 ## 🚀 Kurulum ve Başlatma
 
-Bu platform şu anda bir GCE VM'inde (`epias-airflow-host`) canlı çalışıyor. Yerelde ayağa kaldırmak için:
-
 1. Repo'yu klonlayın ve ana dizine gidin:
    cd epias_data_platform
 
-2. Kimlik bilgilerini yerleştirin:
-   - `credentials/gcp-key.json` (GCP servis hesabı anahtarı — BigQuery, GCS, Dataproc erişimi için)
-   - `.env` dosyasında `GMAIL_APP_PASSWORD` (Airflow email_on_failure alerting için, ADR-0004 — normal hesap şifresi değil, 2FA'lı bir Gmail App Password)
+2. `.env.example` dosyasını `.env` olarak kopyalayıp doldurun (`.env` asla commit edilmez):
+   - `EPIAS_USERNAME`, `EPIAS_PASSWORD`: Şeffaflık Platformu hesabı
+   - `TCMB_EVDS_API_KEY`: döviz kuru
+   - `GMAIL_APP_PASSWORD`: hata e-postaları (normal hesap şifresi değil, 2FA'lı bir Gmail App Password)
+   - `AIRFLOW_ADMIN_PASSWORD`: Airflow arayüzü
+   - `LAKE_DIR`: verinin tutulacağı klasör (varsayılan `./lake`)
+   - `DASHBOARD_DATA` ve `R2_*`: dashboard verisinin yayımlanacağı yer
 
-3. Python bağımlılıklarını yükleyin (yerel geliştirme/dashboard için):
-   pip install -r requirements.txt
-
-4. Airflow'u (webserver + scheduler + Postgres) inşa edin ve başlatın:
+3. Airflow'u (webserver + scheduler + Postgres) inşa edin ve başlatın:
    docker-compose up -d --build
 
-   Not: Silver katman Dataproc Serverless'te çalıştığı için container içinde artık Java/Spark kurulu değil (Dockerfile, ADR-0002) — bu container yalnızca Dataproc batch submit eder.
-
-5. Dashboard'u yerel olarak çalıştırmak için:
+4. Dashboard'u yerel olarak çalıştırmak için `DASHBOARD_DATA`'yı yayımlanan klasöre ayarlayın:
+   pip install -r requirements.txt
    streamlit run dashboard.py
+
+Streamlit Community Cloud'da `DASHBOARD_DATA` ve R2 bilgileri uygulamanın Secrets bölümüne yazılmalıdır; yoksa dashboard veri bulamaz.
 
 ---
 
@@ -98,10 +79,9 @@ Bu platform şu anda bir GCE VM'inde (`epias-airflow-host`) canlı çalışıyor
 
 epias_data_platform/
 ├── dags/
-│   ├── epias_dag.py                  # Ana Airflow DAG — epias_medallion_pipeline_v3 (saatlik)
-│   ├── epias_sources.py              # Kaynak/tablo tanımları (tek doğru kaynak) + Dataproc config
+│   ├── epias_dag.py                  # Ana Airflow DAG — epias_medallion_pipeline_v3 (saatlik) + epias_daily_pipeline
+│   ├── epias_sources.py              # Kaynak/tablo tanımları (tek doğru kaynak)
 │   ├── epias_backfill_dag.py         # Geçmiş veri backfill DAG'ı (gün-gün, manuel)
-│   ├── epias_dataproc_pilot_dag.py   # Dataproc Serverless geçiş pilot DAG'ı
 │   ├── epias_gop_company_activity_dag.py # Günlük şirket bazlı GÖP aktivitesi (ADR-0007)
 │   ├── epias_smf_training_weekly.py  # Haftalık SMF model eğitimi
 │   └── smf_inference_dag.py          # Saatlik SMF tahmini (smf_hourly_inference)
@@ -109,40 +89,34 @@ epias_data_platform/
 │   ├── epias_client.py               # EPIAŞ API Wrapper
 │   ├── weather_client.py             # Open-Meteo API Wrapper
 │   ├── fx_client.py                  # TCMB EVDS döviz kuru API Wrapper
-│   ├── load_to_bigquery.py           # Silver → BigQuery köprüleme
+│   ├── silver.py                     # Bronze → Silver (DuckDB)
+│   ├── publish_dashboard.py          # Dashboard tablolarını Parquet olarak yayımlar
 │   ├── silver_lookback_fix.py        # Silver lookback düzeltmesi (geç güncellenen kayıtlar)
 │   ├── data_quality_check.py         # Veri kalitesi kontrolleri
 │   ├── smf_features.py               # SMF feature engineering
-│   ├── smf_trainer.py                # SMF yön modeli eğitimi (CatBoost)
-│   ├── smf_inference.py              # SMF tahmin (backtest + forward + 7h snapshot)
+│   ├── smf_trainer.py                # SMF yön ve fiyat modeli eğitimi
+│   ├── smf_price.py                  # SMF fiyatı ve %80 aralık
+│   ├── settlement.py                 # Dengesizlik fiyatları (DUY m.110)
+│   ├── smf_inference.py              # SMF tahmin (backtest + forward + 2 saatlik snapshot)
 │   ├── smf_trading_signal.py         # Olasılıksal EV trading sinyali (ADR-08)
 │   ├── smf_walk_forward.py           # Walk-forward doğrulama
 │   ├── smf_direction_model_comparison.py # Yön sınıflandırıcı model karşılaştırması
 │   └── config.py                     # Ortak konfigürasyon
-├── spark_jobs/
-│   ├── bronze_to_silver_*.py         # 25+ Spark ETL süreci — artık Dataproc
-│   │                                  #  Serverless'e submit ediliyor (ADR-0002)
-│   ├── spark_utils.py                # Ortak Spark yardımcıları
-│   └── gcs-connector-hadoop3-*.jar   # GCS bağlantı köprüsü
-├── credentials/
-│   └── gcp-key.json                  # Google Cloud anahtarı
 ├── epias_dbt/
-│   └── models/                       # BigQuery dbt modelleri — staging + marts,
+│   └── models/                       # dbt-duckdb modelleri — staging + marts,
 │                                      #  her staging modeli için dbt test coverage
-├── scripts/                          # backfill_fx_rates.py, cleanup_silver_overlap.py,
-│                                      #  fix_silver_parquet_types.py gibi tek seferlik/yardımcı script'ler
+├── scripts/                          # fill_gap.py, backfill_fx_rates.py ve GCP'den geçişte
+│                                      #  kullanılan tek seferlik script'ler
 ├── docs/
 │   └── epias_openapi.yaml            # EPIAŞ API OpenAPI şeması
-├── infra/
-│   └── gcs-lifecycle-policy.json     # GCS lifecycle (bronze/ → Nearline/Coldline)
 ├── models/                           # SMF walk-forward / ablation / karşılaştırma sonuç CSV'leri
-├── plans/                            # ADR'ler (01–09): tekilleştirme, Dataproc geçişi ve konsolidasyonu,
+├── plans/                            # ADR'ler (01–09): tekilleştirme, eski Dataproc mimarisi,
 │                                      #  veri kalitesi, forward-forecast kalitesi, şirket bazlı aktivite,
 │                                      #  SMF trading sinyali ve doğrulama metodolojisi
 ├── tests/                            # Birim/entegrasyon testleri
 ├── dashboard.py                      # Streamlit yönetici özeti (çok sayfalı)
-├── Dockerfile                        # Airflow imajı (Spark kaldırıldı, sadece Dataproc submit)
-└── docker-compose.yml                # Postgres + Airflow webserver/scheduler (Spark master/worker YOK)
+├── Dockerfile                        # Airflow imajı (Python 3.11, DuckDB, ayrı venv'de dbt)
+└── docker-compose.yml                # Postgres + Airflow webserver/scheduler
 
 ---
 
@@ -152,17 +126,15 @@ Neden LocalExecutor ve Postgres kullanıldı? Varsayılan SequentialExecutor yer
 
 Neden Medallion Mimarisi? Ham veriyi (Bronze) hiç silmeden tutmak, her dönüşümü ayrı katmanda yapmak hata ayıklamayı ve yeniden işlemeyi kolaylaştırır.
 
-**ADR-0002 — Neden Dataproc Serverless'e geçildi?** Her zaman açık duran docker-compose spark-master/spark-worker container'ları (GCE `e2-medium` üzerinde) kaynakları sürekli tüketiyordu. Silver katman artık pay-per-batch Dataproc Serverless'te çalışıyor; container artık Java/Spark içermiyor, sadece `DataprocCreateBatchOperator` ile batch submit ediyor.
+**Neden BigQuery, GCS ve Dataproc'tan DuckDB'ye geçildi (Aralık 2026)?** Veri tek makineye rahatça sığıyor ve tam dbt build DuckDB'de yaklaşık 20 saniye sürüyor. Böylece bulut maliyeti kalktı ve incremental modellere gerek kalmadı. Önceki mimarinin kararları (ADR-0002, ADR-0003) `plans/` altında tarihçe olarak duruyor.
 
-**ADR-0003 — Neden kaynaklar pool'lanıyor?** Her kaynak için ayrı Dataproc batch'i başlatmak, cold-start maliyetini (~3-4 dk) kaynak sayısı kadar (24 kez) ödetiyordu. `DATAPROC_POOL_SIZE=2` ile kaynaklar gruplanıp paylaşılan Spark session'larında çalıştırılıyor — Silver katman süresi ~40 dk'dan ~4 dk'ya indi, bu da saatlik schedule'ı mümkün kıldı.
-
-**Neden saatlik (hourly) pipeline'a geçildi?** EPIAŞ çoğu kaynağı saat saat yayınlıyor; ADR-0003'ün konsolidasyonu sayesinde tüm pipeline saatin içine rahatça sığdığından, günlük yerine saatlik çekim yapılarak veri gün içinde ilerledikçe yeni saatler otomatik yakalanıyor.
+**Neden saatlik (hourly) pipeline?** EPIAŞ çoğu kaynağı saat saat yayınlıyor. SMF tahmininin kullandığı kaynaklar her saat, diğerleri günde bir kez çekiliyor.
 
 **ADR-0004 — Neden `dbt build --fail-fast` ve email alerting eklendi?** 2026-07-25/26'daki Silver dedup incelemesinde ~12 tablonun aylardır sessizce duplike olduğu, çünkü `schema.yml`'deki testlerin hiç çalıştırılmadığı ortaya çıktı. Ayrı bir `run_dbt_tests` task'ı bu *tespit* açığını kapattı ama *önleme* açığını kapatmadı — `dbt run` zaten (muhtemelen bozuk) veriyi yazmıştı. `dbt build --fail-fast`, her modeli kendi testiyle bağımlılık sırasında çalıştırıp ilk gerçek hatada durur; ayrıca `on_failure_callback` artık sadece log atmak yerine Gmail SMTP üzerinden gerçek bir e-posta gönderiyor (`email_on_failure`).
 
-Neden tüm silver Spark job'ları numerik kolonları FLOAT64'e cast ediyor? Bronze API yanıtları bazen tamsayı, bazen ondalık dönebiliyor; bu şema kaymasını (schema drift) önlemek için tüm numerik kolonlar FLOAT64'e sabitlendi.
+Neden Silver'da numerik kolonlar DOUBLE? Bronze API yanıtları bazen tamsayı, bazen ondalık dönebiliyor; bu şema kaymasını (schema drift) önlemek için numerik kolonlar tek tipe sabitlendi.
 
-dbt Path ve Kütüphane bağımlılıkları: Python 3.8 uyumluluğu için `dbt-core < 1.8.0` sürümü sabitlendi ve ENV PATH ayarı ile dbt'nin Airflow içinden sorunsuz tetiklenmesi sağlandı.
+**dbt neden ayrı venv'de?** dbt-core'un bağımlılıkları Airflow'un constraint'leriyle çakışıyor. DuckDB iki ortamda da aynı sürüme sabitlidir, çünkü ikisi de aynı `epias.duckdb` dosyasını açar.
 
 **ML kütüphane sürümleri pinli:** `scikit-learn==1.3.2`, `catboost==1.2.10` (Dockerfile). Pinsiz kurulumda image her rebuild'de PyPI'daki en güncel sürüme kayıyor, VM eğitim ortamından ayrışıp sessizce yanlış tahmin üretiyordu.
 
@@ -170,18 +142,14 @@ dbt Path ve Kütüphane bağımlılıkları: Python 3.8 uyumluluğu için `dbt-c
 
 **UTC tarih kesme hatası sınıfı:** Staging modellerinde `CAST(ts AS DATE)` UTC'de keserek TRT'nin ilk 3 saatini bir önceki güne yazıyordu; 13 staging modelde düzeltildi. Yeni staging modelleri bu kalıba karşı kontrol edilmelidir.
 
-**Neden SMF tahmini karar destek, işlem değil?** Model gerçek ama gürültülü bir avantaj sağlıyor (yön doğruluğu 2 saat önce ~%67, 6–12 saat önce ~%62; T-24h kuralı ~%56); bu yüzden çıktı emir iletmek yerine trader'a beklenen maliyet karşılaştırması sunuyor (ADR-08, ADR-09).
-
-**Maliyet:** BigQuery maliyetinin büyük kısmı, incremental olmayan mart'ların `stg_idm_transactions`'ı her çalışmada tam taramasından geliyordu; bu kalıp birkaç mart'ta düzeltildi. Yeni mart'lar bu açıdan gözden geçirilmelidir.
+**Neden SMF tahmini karar destek, işlem değil?** Geliştirme sırasında ölçülen yön doğruluğu 2 saat önce ~%67, 6–12 saat önce ~%62; "dünkü aynı saat" kuralı ~%56. Fiyat hatası 2 saat önce 669 TL/MWh, "SMF = son GİP işlemi" kuralı 702 TL/MWh. Bu ölçümler model seçiminde kullanılan aylara aittir; dondurulmuş modelle, seçimden sonraki canlı veride henüz doğrulanmadı.
 
 ---
 
 ## 🔗 Servisler ve Erişim
 
-- Airflow UI: localhost:8080 (GCE üzerinde: VM'in dinamik IP'si — bkz. firewall notu)
-- Streamlit Dashboard: canlı ortamda [epiasdataplatform.streamlit.app](https://epiasdataplatform.streamlit.app/) (Streamlit Community Cloud); yerelde localhost:8501 (`streamlit run dashboard.py` veya `run_dashboard_local.bat`)
-
-Not: GCE VM'in IP'si dinamik olduğundan firewall kurallarını buna göre güncellemek gerekebilir.
+- Airflow UI: localhost:8080 (yalnızca yerel; sunucuda `ssh -L 8080:localhost:8080` ile erişilir)
+- Streamlit Dashboard: canlı ortamda [epiasdataplatform.streamlit.app](https://epiasdataplatform.streamlit.app/) (Streamlit Community Cloud); yerelde localhost:8501
 
 ---
 
@@ -193,5 +161,4 @@ mehmetkarahanc@gmail.com
 ---
 
 ### 💡 Not
-Bu platform, enerji maliyetlerini optimize etmek ve piyasa risklerini öngörmek için tasarlanmıştır. Veri akışı sırasında "Forbidden 403" hatası alınması durumunda GCP faturalandırma hesabı kontrol edilmelidir. Gün öncesi piyasası (pricing/dam_clearing/price_ind_bid) kaynakları, EPIAŞ'ın kendi yayın kesim saatinden önce boş sonuç dönebilir — bu artık hata değil, `allow_empty=True` ile beklenen bir durum olarak ele alınıyor.
-</content>
+Bu platform, enerji maliyetlerini optimize etmek ve piyasa risklerini öngörmek için tasarlanmıştır. Gün öncesi piyasası (pricing/dam_clearing/price_ind_bid) kaynakları, EPIAŞ'ın kendi yayın kesim saatinden önce boş sonuç dönebilir — bu artık hata değil, `allow_empty=True` ile beklenen bir durum olarak ele alınıyor.

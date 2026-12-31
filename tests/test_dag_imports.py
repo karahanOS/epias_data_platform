@@ -1,6 +1,6 @@
 """Every DAG file must import cleanly on the production Airflow/Python version.
 
-Runs in CI on Python 3.8 + apache-airflow 2.8.0 (same as the Dockerfile's base image).
+Runs in CI on Python 3.11 + apache-airflow 2.8.0 (same as the Dockerfile's base image).
 """
 from pathlib import Path
 
