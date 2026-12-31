@@ -1,71 +1,79 @@
-{{ config(materialized='table', partition_by={"field": "date", "data_type": "date"}) }}
+{{ config(materialized='table') }}
 
 -- ─────────────────────────────────────────────────────────────────────────────
 -- mart_price_analysis: Saatlik PTF / SMF fiyat analizi
---
 -- Yeni kolonlar (Sprint A):
---   price_block              — Puant/Gündüz/Gece (EPİAŞ haftalık rapor segmentleri)
---   daily_ptf_range          — O günün MAX(PTF) − MIN(PTF) (pencere fonksiyonu)
---   deficit_settlement_price — GREATEST(PTF, SMF) × 1.03  (DUY Açık takas)
---   surplus_settlement_price — LEAST(PTF, SMF) × 0.97     (DUY Fazla takas)
---   cap_proximity_pct        — PTF / 4.500 × 100           (tavan yakınlık %)
---   is_zero_price            — PTF = 0 saati (güneş fazlası / düşük talep sinyali)
---
+-- price_block              — Puant/Gündüz/Gece (EPİAŞ haftalık rapor segmentleri)
+-- daily_ptf_range          — O günün MAX(PTF) − MIN(PTF) (pencere fonksiyonu)
+-- deficit_settlement_price — açıkta kalan tarafın ödediği dengesizlik fiyatı (DUY m.110)
+-- surplus_settlement_price — fazlada kalan tarafın aldığı fiyat; negatifse o da öder (DUY m.110)
+-- cap_proximity_pct        — PTF / 4.500 × 100           (tavan yakınlık %)
+-- is_zero_price            — PTF = 0 saati (güneş fazlası / düşük talep sinyali)
 -- Tavan: 4.500 TL/MWh (EPDK Karar 14459, 04 Nisan 2026)
 -- Blok tanımları (EPİAŞ): Gece 22–05, Gündüz 06–16, Puant 17–21
 -- ─────────────────────────────────────────────────────────────────────────────
-
 WITH base AS (
+  SELECT
+    p.date,
+    p.hour,
+    p.ptf_try,
+    s.smf_try,
+    (
+      p.ptf_try - COALESCE(s.smf_try, p.ptf_try)
+    ) AS price_spread,
+    CASE
+      WHEN EXTRACT(MONTH FROM p.date) IN (12, 1, 2)
+      THEN 'Kış'
+      WHEN EXTRACT(MONTH FROM p.date) IN (3, 4, 5)
+      THEN 'İlkbahar'
+      WHEN EXTRACT(MONTH FROM p.date) IN (6, 7, 8)
+      THEN 'Yaz'
+      ELSE 'Sonbahar'
+    END AS season,
+    CASE
+      WHEN p.hour BETWEEN 17 AND 21
+      THEN 'Puant'
+      WHEN p.hour BETWEEN 6 AND 16
+      THEN 'Gündüz'
+      -- 0–5 ve 22–23
+      ELSE 'Gece'
+    -- EPİAŞ fiyat blokları (Türkiye yerel saati — UTC+3, DST yok)
+    END AS price_block,
+    -- Before 2026: +/- 3% in every hour. Same rule in src/settlement.py.
+    ROUND(CASE
+      WHEN p.date < DATE '2026-01-01' THEN GREATEST(p.ptf_try, s.smf_try) * 1.03
+      WHEN GREATEST(p.ptf_try, s.smf_try) >= r.price_cap THEN r.price_cap * 1.05 * (1 + r.k)
+      ELSE GREATEST(p.ptf_try, s.smf_try, r.v) * (1 + r.k)
+    END, 4) AS deficit_settlement_price,
+    ROUND(CASE
+      WHEN p.date < DATE '2026-01-01' THEN LEAST(p.ptf_try, s.smf_try) * 0.97
+      WHEN LEAST(p.ptf_try, s.smf_try) < r.v THEN -100 * (1 + r.l)
+      ELSE LEAST(p.ptf_try, s.smf_try) * (1 - r.l)
+    END, 4) AS surplus_settlement_price,
+    -- Tavan yakınlığı — 4.500 TL/MWh (Nisan 2026+)
+    ROUND(p.ptf_try / 4500.0 * 100.0, 2) AS cap_proximity_pct,
+    (
+      p.ptf_try = 0
+    -- Sıfır fiyat saati (güneş fazlası / düşük talep sinyali)
+    ) AS is_zero_price
+  FROM {{ ref('stg_pricing') }} AS p
+  LEFT JOIN {{ ref('stg_smf') }} AS s
+    ON p.date = s.date AND p.hour = s.hour
+  LEFT JOIN {{ ref('stg_system_direction') }} AS d
+    ON p.date = d.date AND p.hour = d.hour
+  CROSS JOIN LATERAL (
     SELECT
-        p.date,
-        p.hour,
-        p.ptf_try,
-        s.smf_try,
-        (p.ptf_try - COALESCE(s.smf_try, p.ptf_try)) AS price_spread,
-
-        CASE
-            WHEN EXTRACT(MONTH FROM p.date) IN (12, 1, 2) THEN 'Kış'
-            WHEN EXTRACT(MONTH FROM p.date) IN (3, 4, 5)  THEN 'İlkbahar'
-            WHEN EXTRACT(MONTH FROM p.date) IN (6, 7, 8)  THEN 'Yaz'
-            ELSE 'Sonbahar'
-        END AS season,
-
-        -- EPİAŞ fiyat blokları (Türkiye yerel saati — UTC+3, DST yok)
-        CASE
-            WHEN p.hour BETWEEN 17 AND 21 THEN 'Puant'
-            WHEN p.hour BETWEEN 6  AND 16 THEN 'Gündüz'
-            ELSE 'Gece'                          -- 0–5 ve 22–23
-        END AS price_block,
-
-        -- DUY takas fiyatları (k=ℓ=0.03)
-        ROUND(
-            GREATEST(p.ptf_try, COALESCE(s.smf_try, p.ptf_try)) * 1.03,
-            4
-        ) AS deficit_settlement_price,
-
-        ROUND(
-            LEAST(p.ptf_try, COALESCE(s.smf_try, p.ptf_try)) * 0.97,
-            4
-        ) AS surplus_settlement_price,
-
-        -- Tavan yakınlığı — 4.500 TL/MWh (Nisan 2026+)
-        ROUND(p.ptf_try / 4500.0 * 100.0, 2) AS cap_proximity_pct,
-
-        -- Sıfır fiyat saati (güneş fazlası / düşük talep sinyali)
-        (p.ptf_try = 0) AS is_zero_price
-
-    FROM {{ ref('stg_pricing') }} p
-    LEFT JOIN {{ ref('stg_smf') }} s ON p.date = s.date AND p.hour = s.hour
+      CASE WHEN d.system_direction = 'ENERGY_DEFICIT' THEN 0.06 ELSE 0.03 END AS k,
+      CASE WHEN d.system_direction = 'ENERGY_SURPLUS' THEN 0.06 ELSE 0.03 END AS l,
+      CASE WHEN p.date < DATE '2026-11-01' THEN 150 ELSE 100 END AS v,
+      CASE WHEN p.date < DATE '2026-04-04' THEN 3400 ELSE 4500 END AS price_cap
+  ) AS r
 )
-
 SELECT
-    b.*,
-
-    -- Günlük PTF aralığı (MAX − MIN pencere fonksiyonu)
-    ROUND(
-        MAX(b.ptf_try) OVER (PARTITION BY b.date)
-        - MIN(b.ptf_try) OVER (PARTITION BY b.date),
-        4
-    ) AS daily_ptf_range
-
-FROM base b
+  b.*,
+  ROUND(
+    MAX(b.ptf_try) OVER (PARTITION BY b.date) - MIN(b.ptf_try) OVER (PARTITION BY b.date),
+    4
+  -- Günlük PTF aralığı (MAX − MIN pencere fonksiyonu)
+  ) AS daily_ptf_range
+FROM base AS b

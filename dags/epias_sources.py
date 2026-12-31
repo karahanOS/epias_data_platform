@@ -3,25 +3,14 @@ Single source of truth for EPIAS data source configuration.
 
 Imported by epias_dag.py (daily pipeline) and epias_backfill_dag.py.
 
-Tuple fields: (method_name, gcs_path, allow_empty, backfill_eligible, daily_eligible)
+Tuple fields: (method_name, bronze_path, allow_empty, backfill_eligible, daily_eligible)
   - backfill_eligible : include in epias_backfill_dag.py runs
   - daily_eligible    : include in epias_dag.py daily runs
 """
 from __future__ import annotations  # PEP 563 — defers annotation evaluation (Python 3.8 compat)
 
-# ── DATAPROC SERVERLESS (ADR-0002: dags/../plans/02-spark-airflow-hosting-migration.md) ──
-# Replaces the always-on docker-compose spark-master/spark-worker containers with
-# pay-per-batch Dataproc Serverless jobs. See the ADR's "Pilot Results" section for
-# the IAM setup this depends on (project-level roles/dataproc.editor,
-# roles/storage.objectAdmin on the bucket, and roles/iam.serviceAccountUser on itself).
-GCP_PROJECT_ID           = "epias-data-platform"
-DATAPROC_REGION          = "europe-west1"           # matches the epias-data-lake bucket's region
-DATAPROC_SERVICE_ACCOUNT = f"epias-dataproc@{GCP_PROJECT_ID}.iam.gserviceaccount.com"
-DATAPROC_JOBS_PREFIX     = "gs://epias-data-lake/dataproc/jobs"
-DATAPROC_RUNTIME_VERSION = "2.2"
-
 EPIAS_SOURCES: dict[str, tuple[str, str, bool, bool, bool]] = {
-    # key: (method_name, gcs_path, allow_empty, backfill_eligible, daily_eligible)
+    # key: (method_name, bronze_path, allow_empty, backfill_eligible, daily_eligible)
     #
     # pricing/dam_clearing/price_ind_bid: allow_empty=True since 2026-07-29.
     # These are Gün Öncesi Piyasası (day-ahead market) endpoints — EPIAS's own
@@ -125,26 +114,10 @@ EPIAS_SOURCES: dict[str, tuple[str, str, bool, bool, bool]] = {
     "generation":       ("get_realtime_generation",         "bronze/generation",       True,  True,  True),
     "load_estimation":  ("get_load_estimation_plan",        "bronze/load_estimation",  False, True,  True),
     "outages":          ("get_outages",                     "bronze/outages",          True,  True,  True),
-    "dams":             ("get_dams",                        "bronze/dams",             False, True,  True),
     # Stopped 2026-12-20 (daily_eligible=False): nothing in Gold or the dashboard reads
     # them. Existing Silver data is kept; flip back to True to resume ingestion.
     "injection":        ("get_injection_quantity",          "bronze/injection",        True,  False, False),
     "uevcb_list":       ("get_uevcb_list",                  "bronze/uevcb_list",       True,  False, False),
-    # unlicensed: backfill_eligible flipped True 2026-07-30. This source is
-    # published monthly (~35-day lag per get_unlicensed_generation()'s own
-    # docstring), and the daily pipeline's single-day T-35 rolling window
-    # structurally misses most days (only catches a date if it happens to
-    # land exactly on/after that month's settlement). A periodic full-range
-    # historical backfill (which derives partitions from the actual date in
-    # the data, not from the requested ds) is the only way to catch up —
-    # re-run `epias_historical_backfill` scoped to "unlicensed" periodically
-    # (e.g. monthly) until this gets a proper recurring catch-up mechanism.
-    # allow_empty flipped True 2026-07-30 too: the most recent 1-2 months are
-    # legitimately not settled/published yet at any given backfill time (same
-    # "not published yet" shape as the day-ahead-market allow_empty fix
-    # earlier today), so a strict raise-on-empty here would permanently fail
-    # the tail end of every historical backfill run.
-    "unlicensed":       ("get_unlicensed_generation",       "bronze/unlicensed",       True,  True,  True),
     # static reference data: runs daily but not backfilled (no date dimension)
     "participants":     ("get_market_participants",         "bronze/participants",     True,  False, True),
     # backfill-only: not yet promoted to daily pipeline
@@ -191,6 +164,7 @@ EPIAS_SOURCES: dict[str, tuple[str, str, bool, bool, bool]] = {
 SMF_HOURLY_SOURCES: frozenset = frozenset({
     "smf", "system_direction", "pricing", "interim_mcp", "load_estimation",
     "res_forecast", "aic", "outages", "order_up", "order_down", "imbalance",
+    "idm_transactions", "consumption", "generation", "dpp",
 })
 
 # dbt selection for the hourly run: the SMF marts and everything upstream of them.
@@ -203,9 +177,7 @@ SMF_DBT_SELECT: list[str] = [
 # hourly run skips them; the daily full build refreshes them. Recompute if
 # SMF_HOURLY_SOURCES or the SMF marts' inputs change.
 SMF_DBT_EXCLUDE_DAILY_ONLY: list[str] = [
-    "stg_dam_clearing", "stg_fx_rates", "stg_generation", "stg_idm_transactions",
-    "stg_idm_transactions_recent", "mart_gip_company_activity", "stg_load_vs_actual",
-    "stg_weather",
+    "stg_dam_clearing", "stg_fx_rates", "stg_weather",
 ]
 
 # Models excluded from dbt runs while their Silver backfill is incomplete.
@@ -243,115 +215,28 @@ DBT_EXCLUDE_PENDING_BACKFILL: list[str] = [
 ]
 
 
-# ── DATAPROC BATCH CONSOLIDATION (ADR-0003: plans/03-dataproc-batch-consolidation.md) ──
-# A full validation run (2026-07-23) showed every Dataproc Serverless batch takes
-# 3-4.5 minutes almost entirely due to cold start (session provisioning, runtime
-# image pull) — actual per-source data volume is tiny. With one batch per source
-# and the dataproc_batches pool limited to 2 concurrent slots (12 vCPU/batch,
-# 24-vCPU quota — see ADR-0002), ~24 sources took ~40 minutes serialized in waves
-# of 2, incompatible with an hourly schedule. Fix: group sources into POOL_SIZE
-# batches, each running its sources sequentially inside ONE shared Spark session
-# via silver_batch_runner.py, so cold start is paid POOL_SIZE times, not once per
-# source. DATAPROC_POOL_SIZE must stay in sync with the actual Airflow pool's
-# slot count (`airflow pools set dataproc_batches <n> ...` / Admin -> Pools).
-DATAPROC_POOL      = "dataproc_batches"
-DATAPROC_POOL_SIZE = 2
+# ── SILVER (DuckDB, src/silver.py) ──────────────────────────────────────────────
+# Every task that writes the lake (Silver partition swaps) or epias.duckdb (dbt,
+# ML) runs in this 1-slot pool: DuckDB allows one writer process, and the hourly
+# and daily DAGs must not swap a Silver partition while the other's dbt reads it.
+# Create once: `airflow pools set lake 1 "lake + epias.duckdb writers"`.
+LAKE_POOL = "lake"
+
+# The hourly dbt build updates this; smf_hourly_inference starts on it.
+SMF_FEATURES_URI = "lake://smf_features"
 
 
-def group_sources(keys: list, n_groups: int = DATAPROC_POOL_SIZE) -> list:
-    """Split source keys into n_groups roughly-equal, order-preserving chunks."""
-    n_groups = max(1, min(n_groups, len(keys)))
-    groups = [[] for _ in range(n_groups)]
-    for i, key in enumerate(keys):
-        groups[i % n_groups].append(key)
-    return [g for g in groups if g]
-
-
-def make_silver_batch_task(task_id: str, sources: list, ds_args: list):
-    """
-    One Dataproc Serverless batch running several sources' bronze_to_silver_*.py
-    transforms sequentially inside a single shared Spark session (see
-    spark_jobs/silver_batch_runner.py) — instead of one batch, and one ~3-4 min
-    cold start, per source. Each source's own transform logic is unchanged.
-    """
+def make_silver_task(task_id: str, sources: list, ds: str, backfill: bool = False):
+    """Bronze -> Silver for several sources in one process (src/silver.py)."""
     # Lazy import keeps this module importable without Airflow (e.g. in unit tests).
-    from airflow.providers.google.cloud.operators.dataproc import DataprocCreateBatchOperator
-    safe_id = task_id.replace("_", "-")
-    python_file_uris = [f"{DATAPROC_JOBS_PREFIX}/spark_utils.py"] + [
-        f"{DATAPROC_JOBS_PREFIX}/bronze_to_silver_{s}.py" for s in sources
-    ]
-    return DataprocCreateBatchOperator(
+    from airflow.operators.bash import BashOperator
+    return BashOperator(
         task_id=task_id,
-        project_id=GCP_PROJECT_ID,
-        region=DATAPROC_REGION,
-        batch={
-            "pyspark_batch": {
-                "main_python_file_uri": f"{DATAPROC_JOBS_PREFIX}/silver_batch_runner.py",
-                "python_file_uris": python_file_uris,
-                "args": ds_args + [f"--sources={','.join(sources)}"],
-            },
-            "runtime_config": {
-                "version": DATAPROC_RUNTIME_VERSION,
-                # NOTE: Dataproc Serverless enforces a hard minimum of 2 executors
-                # (confirmed empirically — "Serverless Spark must have at least 2
-                # initial executors" when spark.executor.instances=1 was tried).
-                # Combined with the 4-cores-per-unit default, 12 vCPU (1 driver +
-                # 2 executors) is the practical floor for a batch — not reducible.
-                # Fits within the increased CPUS_ALL_REGIONS quota (see ADR-0002).
-                "properties": {
-                    # 2026-08-28: no explicit disk size was ever set, so every
-                    # batch used Dataproc Serverless's default (documented as
-                    # "100GiB per core" per driver/executor unit) — for our
-                    # 4-cores-per-unit config that's ~400GiB per unit, ~1.2TB
-                    # per batch. Confirmed live via alert emails hitting
-                    # "Quota 'HDB_TOTAL_GB' exceeded. Limit: 500.0 in region
-                    # europe-west1" and "zone ... does not have enough
-                    # resources available" on most hourly runs that day —
-                    # matches this project's own "actual per-source data
-                    # volume is tiny" note (ADR-0003), so the default is pure
-                    # waste here. 250GiB is the documented hard floor
-                    # ("must be at least 250GiB") for the standard disk tier
-                    # — cannot go lower via config. NOTE: even 3 units (1
-                    # driver + 2 executors) at this floor is 750GiB/batch,
-                    # which can still exceed the 500GB regional HDB_TOTAL_GB
-                    # quota on its own — if HDB_TOTAL_GB errors persist after
-                    # this change, that quota itself needs a Console increase,
-                    # not a further code reduction (there isn't one available).
-                    "spark.dataproc.driver.disk.size":   "250g",
-                    "spark.dataproc.executor.disk.size": "250g",
-                },
-            },
-            "environment_config": {
-                # Must be explicit — without it Dataproc defaults to the project's
-                # default Compute Engine service account, which our dedicated
-                # service account has no rights to impersonate (see ADR-0002).
-                "execution_config": {"service_account": DATAPROC_SERVICE_ACCOUNT},
-            },
-        },
-        # Dataproc batch IDs must be unique and DNS-safe (lowercase, hyphens only).
-        # Must include try_number — a batch_id tied only to the logical timestamp
-        # is IDENTICAL across retries/clears of the same task instance, so a task
-        # that failed once (e.g. hit a transient quota error) would just re-attach
-        # to that same already-failed batch on every subsequent retry forever,
-        # instead of submitting a fresh one (observed directly during ADR-0002
-        # rollout — "Batch with given id already exists" on every retry).
-        batch_id=f"epias-{safe_id}-{{{{ ts_nodash | lower }}}}-{{{{ ti.try_number }}}}",
-        # Cap concurrent Dataproc batch submissions at DATAPROC_POOL_SIZE (pool's
-        # slot count) so total requested vCPU (12/batch) never exceeds the
-        # 24-vCPU CPUS_ALL_REGIONS quota, regardless of the DAG's max_active_tasks.
-        # Bronze fetch/save tasks are unaffected — only Dataproc-submitting
-        # tasks use this pool. See ADR-0002.
-        pool=DATAPROC_POOL,
-        # ADR-0003 fault isolation: with per-source batches, one source's bronze
-        # fetch failing only blocked that one source's silver task. Grouping
-        # sources into shared batches means the default "all_success" trigger
-        # rule would skip the WHOLE group's batch (and every other source in
-        # it) if even one source's bronze task fails — observed directly on a
-        # test run where get_smf/get_idm_transactions/get_outages hit an
-        # unrelated EPIAS API date-validity error and silently took down every
-        # other source sharing their group. "all_done" restores per-source
-        # isolation: silver_batch_runner.py's own try/except already skips a
-        # missing/unreadable bronze file for one source without affecting the
-        # rest of the group.
+        bash_command=(f"python /opt/airflow/src/silver.py {ds} --sources={','.join(sources)}"
+                      + (" --backfill" if backfill else "")),
+        pool=LAKE_POOL,
+        # One source's Bronze fetch failing must not skip the other sources' Silver:
+        # silver.py skips a missing Bronze file per source and still exits non-zero
+        # if any source actually failed.
         trigger_rule="all_done",
     )

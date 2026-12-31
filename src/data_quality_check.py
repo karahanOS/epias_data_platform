@@ -24,8 +24,8 @@ import logging
 from datetime import date, datetime
 from typing import Dict, List, Optional
 import pandas as pd
-from google.cloud import bigquery
-from config import GCP_PROJECT_ID as PROJECT, BQ_GOLD_DATASET as GOLD, get_bq_client
+import duckdb
+from config import DUCKDB_PATH, db
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger("DQCheck")
@@ -56,11 +56,6 @@ EVENT_TABLES = {
     "stg_outages": {"key_col": "outage_capacity_mwh", "label": "Arıza/Bakım Bildirimleri"},
 }
 
-# Günlük granüllü tablolar (date bazlı)
-DAILY_TABLES = {
-    "stg_dams": {"key_col": "total_storage_mwh", "min_val": 0, "label": "Baraj Depolama"},
-}
-
 # Mart tabloları — temel sağlık kontrolü
 MART_TABLES = [
     "mart_price_analysis",
@@ -78,12 +73,17 @@ MART_TABLES = [
 ]
 
 # ── Bağlantı ────────────────────────────────────────────────────────────────
-def get_client() -> bigquery.Client:
-    return get_bq_client()
+def get_client() -> duckdb.DuckDBPyConnection:
+    return db(read_only=True)
 
-def q(client: bigquery.Client, sql: str) -> pd.DataFrame:
+def q(client: duckdb.DuckDBPyConnection, sql: str) -> pd.DataFrame:
     try:
-        return client.query(sql).to_dataframe()
+        cur = client.execute(sql)
+        dates = [d[0] for d in cur.description if d[1] == "DATE"]
+        df = cur.df()
+        for c in dates:  # keep datetime.date like BigQuery did; the checks subtract date.today()
+            df[c] = df[c].dt.date
+        return df
     except Exception as e:
         return pd.DataFrame({"error": [str(e)]})
 
@@ -106,7 +106,7 @@ def check_hourly_table(client, table: str, meta: dict) -> dict:
         COUNT(DISTINCT date)                         AS distinct_days,
         COUNT(DISTINCT CONCAT(CAST(date AS STRING),
               CAST(hour AS STRING)))                 AS distinct_hours
-    FROM `{PROJECT}.{GOLD}.{table}`
+    FROM {table}
     WHERE date >= '{START_DATE}'
     """
     df = q(client, sql)
@@ -147,7 +147,7 @@ def find_gaps(client, table: str, top_n: int = 10) -> list[dict]:
     """Günlük saat sayısı < 24 olan günleri döndürür."""
     sql = f"""
     SELECT date, COUNT(*) AS hour_count, 24 - COUNT(*) AS missing_hours
-    FROM `{PROJECT}.{GOLD}.{table}`
+    FROM {table}
     WHERE date >= '{START_DATE}'
     GROUP BY date
     HAVING COUNT(*) < 24
@@ -168,7 +168,7 @@ def find_missing_dates(client, table: str) -> int:
         FROM UNNEST(GENERATE_DATE_ARRAY('{START_DATE}', '{TODAY}')) AS date
     ),
     present AS (
-        SELECT DISTINCT date FROM `{PROJECT}.{GOLD}.{table}`
+        SELECT DISTINCT date FROM {table}
         WHERE date >= '{START_DATE}'
     )
     SELECT COUNT(*) AS missing_day_count
@@ -192,7 +192,7 @@ def check_mart(client, table: str) -> dict:
 
     # Aylık mart'lar için DATE dönüşümü
     if date_col == "year_month":
-        date_expr = f"PARSE_DATE('%Y-%m', CAST({date_col} AS STRING))"
+        date_expr = f"CAST(strptime(CAST({date_col} AS VARCHAR), '%Y-%m') AS DATE)"
     else:
         date_expr = date_col
 
@@ -201,7 +201,7 @@ def check_mart(client, table: str) -> dict:
         COUNT(*)           AS total_rows,
         MIN({date_expr})   AS min_date,
         MAX({date_expr})   AS max_date
-    FROM `{PROJECT}.{GOLD}.{table}`
+    FROM {table}
     """
     df = q(client, sql)
     if "error" in df.columns:
@@ -234,7 +234,7 @@ def ptf_sanity(client) -> dict:
         COUNTIF(ptf_try <= 0)                    AS zero_or_negative,
         COUNTIF(ptf_try > 10000)                 AS above_10k,
         COUNT(*)                                 AS total
-    FROM `{PROJECT}.{GOLD}.stg_pricing`
+    FROM stg_pricing
     WHERE date >= '{START_DATE}'
     """
     df = q(client, sql)
@@ -251,7 +251,7 @@ def check_weather(client) -> dict:
         MAX(CAST(date AS DATE))           AS max_date,
         COUNT(*)                          AS total_rows,
         COUNT(DISTINCT CAST(date AS DATE)) AS days
-    FROM `{PROJECT}.{GOLD}.stg_weather`
+    FROM stg_weather
     WHERE CAST(date AS DATE) >= '{START_DATE}'
     GROUP BY city_name
     ORDER BY city_name
@@ -309,7 +309,7 @@ def main():
     print(f"  Kontrol aralığı : {START_DATE} → {TODAY}")
     print(f"  Beklenen gün    : {EXPECTED_DAYS}")
     print(f"  Beklenen saat   : {EXPECTED_HOURS:,}")
-    print(f"  Proje           : {PROJECT}.{GOLD}")
+    print(f"  Veritabanı      : {DUCKDB_PATH}")
 
     # ── Saatlik tablolar ──────────────────────────────────────────────────
     print_section("1. SAATLİK STAGING TABLOLARI")
@@ -367,7 +367,7 @@ def main():
             sql = f"""
             SELECT COUNT(*) AS total_rows, MIN(date) AS min_date, MAX(date) AS max_date,
                    COUNT(DISTINCT date) AS days
-            FROM `{PROJECT}.{GOLD}.{table}`
+            FROM {table}
             WHERE date >= '{START_DATE}'
             """
             df = q(client, sql)

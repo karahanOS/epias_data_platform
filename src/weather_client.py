@@ -96,6 +96,30 @@ class WeatherClient:
 
         return df
 
+    def get_temperature_forecast(self, start_date: str, end_date: str) -> list:
+        """Temperature as it was forecast 24 hours ahead, one row per hour and city.
+        Unlike the archive above it never holds what was not known a day before,
+        and it also covers the coming days. Weather data by Open-Meteo.com (CC BY 4.0)."""
+        responses = self.client.weather_api(
+            "https://previous-runs-api.open-meteo.com/v1/forecast",
+            params={
+                "latitude": [c["latitude"] for c in CITIES.values()],
+                "longitude": [c["longitude"] for c in CITIES.values()],
+                "hourly": ["temperature_2m_previous_day1"],
+                "timezone": "Europe/Istanbul",
+                "start_date": start_date,
+                "end_date": end_date,
+            }
+        )
+        rows = []
+        for city, response in zip(CITIES, responses):
+            hourly = response.Hourly()
+            values = hourly.Variables(0).ValuesAsNumpy()
+            times = pd.date_range(pd.Timestamp(hourly.Time(), unit="s", tz="UTC"), periods=len(values), freq="h")
+            rows += [{"datetime": t.isoformat(), "city": city, "temperature_2m": float(v)}
+                     for t, v in zip(times, values) if not np.isnan(v)]
+        return rows
+
     def get_weighted_weather(self, start_date: str, end_date: str) -> list:
         """
         4 şehir için hava durumu çeker ve ağırlıklı Türkiye ortalamasını hesaplar.

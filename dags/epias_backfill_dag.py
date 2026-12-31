@@ -7,7 +7,7 @@ Purpose  : Ingest EPIAS data from BACKFILL_START_DATE to today in weekly chunks.
 Design   :
   - Processes data WEEK_CHUNK_DAYS days at a time to stay within API limits.
   - max_active_tasks=2 prevents parallel API hammering (EPIAS rate limit: 80 req/min).
-  - Each chunk saves directly to GCS Bronze as parquet.
+  - Each chunk saves to Bronze (LAKE_ROOT/bronze) as parquet.
   - After all chunks complete, a single dbt run builds the full Gold layer.
   - Model training runs ONCE at the end on the full dataset.
 
@@ -27,19 +27,17 @@ from airflow import DAG
 from airflow.operators.python import PythonOperator
 from airflow.operators.bash import BashOperator
 from airflow.models import Variable
-# Silver layer runs on Dataproc Serverless (ADR-0002), consolidated into
-# DATAPROC_POOL_SIZE batches instead of one per source (ADR-0003) — see
-# epias_sources.group_sources / make_silver_batch_task.
 from epias_sources import (
     EPIAS_SOURCES,
     DBT_EXCLUDE_PENDING_BACKFILL,
-    group_sources,
-    make_silver_batch_task,
+    LAKE_POOL,
+    make_silver_task,
 )
 
 sys.path.insert(0, "/opt/airflow/src")
 try:
     from epias_client import EPIASClient
+    from config import write_bronze
 except ImportError as exc:
     logging.error(f"Modül yükleme hatası: {exc}")
 
@@ -67,7 +65,6 @@ except Exception:
     # Fallback: yesterday — safe default that never reaches today's daily partition
     BACKFILL_END_DATE = (datetime.utcnow() - timedelta(days=1)).strftime("%Y-%m-%d")
 WEEK_CHUNK_DAYS     = 7      # Process 1 week at a time per task
-BUCKET_NAME         = "epias-data-lake"
 
 # Per-source chunk-size override. Most EPIAS endpoints accept a real date
 # range and a 7-day chunk safely returns the whole week. supply_demand is an
@@ -86,14 +83,14 @@ SOURCE_CHUNK_DAYS: dict[str, int] = {
 # ── SOURCES TO BACKFILL ───────────────────────────────────────────────────────
 # Only include sources where historical data is meaningful.
 # Excluded: get_market_participants (static, no date), get_uevcb_list (slow bulk)
-# v[3] = backfill_eligible; v[:3] = (method_name, gcs_path, allow_empty)
+# v[3] = backfill_eligible; v[:3] = (method_name, bronze_path, allow_empty)
 #
 # Optional scoping: set an Airflow Variable to backfill only specific sources
-# instead of the full set (useful for a source added later — e.g. "dams" — or
+# instead of the full set (useful for a source added later — e.g. "outages" — or
 # a narrow gap-repair run for one source over a short date range set via
 # backfill_start_date/backfill_end_date).
-#   airflow variables set backfill_sources_filter "dams"
-#   airflow variables set backfill_sources_filter "dams,load_estimation"
+#   airflow variables set backfill_sources_filter "outages"
+#   airflow variables set backfill_sources_filter "outages,load_estimation"
 # Leave unset (default "") to backfill every eligible source, as before.
 try:
     _sources_filter_raw = Variable.get("backfill_sources_filter", default_var="")
@@ -126,8 +123,8 @@ def backfill_chunk(method_name: str, bucket_path: str,
                    chunk_start: str, chunk_end: str,
                    allow_empty: bool = False, **context) -> None:
     """
-    Fetch one week of data for one source and write to GCS.
-    File path: gs://bucket/bronze/<source>/<chunk_start>_<chunk_end>.parquet
+    Fetch one week of data for one source and write it to Bronze.
+    File path: LAKE_ROOT/bronze/<source>/backfill_<chunk_start>_<chunk_end>.parquet
     This avoids overwriting the daily files already written by the main pipeline.
     """
     import time
@@ -150,19 +147,9 @@ def backfill_chunk(method_name: str, bucket_path: str,
             return
         raise ValueError(f"No data returned for {method_name} ({chunk_start}→{chunk_end})")
 
-    df = pd.DataFrame(data)
-
-    # Coerce integer columns to float64 so all weekly chunks share DOUBLE physical type
-    # in Parquet. Without this, pandas infers int64 when API values happen to be round
-    # numbers, creating INT64 columns that Spark cannot coerce to DOUBLE at read time.
-    int_cols = df.select_dtypes(include=["int32", "int64"]).columns.tolist()
-    if int_cols:
-        df[int_cols] = df[int_cols].astype("float64")
-
-    # Write one parquet per chunk — never overwrites daily operational files
-    gcs_path = f"gs://{BUCKET_NAME}/{bucket_path}/backfill_{chunk_start}_{chunk_end}.parquet"
-    df.to_parquet(gcs_path, index=False)
-    logger.info(f"✅ Written {len(df):,} rows → {gcs_path}")
+    # One parquet per chunk — never overwrites daily operational files (ints -> float64 inside)
+    path = write_bronze(data, f"{bucket_path}/backfill_{chunk_start}_{chunk_end}.parquet")
+    logger.info(f"✅ Written {len(data):,} rows → {path}")
 
     # Polite delay between chunks to respect EPIAS rate limit (80 req/min)
     time.sleep(1)
@@ -170,7 +157,7 @@ def backfill_chunk(method_name: str, bucket_path: str,
 
 def backfill_weather_chunk(chunk_start: str, chunk_end: str, **context) -> None:
     """
-    Fetch historical weather data for all 4 cities and write to GCS.
+    Fetch historical weather data for all 4 cities and write it to Bronze.
     Uses open-meteo archive API — no rate limit, no auth required.
     Saved per-city so stg_weather (unique_key=[date, hour, city_name]) can ingest correctly.
     """
@@ -204,11 +191,9 @@ def backfill_weather_chunk(chunk_start: str, chunk_end: str, **context) -> None:
         logger.warning(f"No weather data for {chunk_start}→{chunk_end}")
         return
 
-    import pandas as pd
     combined = pd.concat(all_rows, ignore_index=True)
-    gcs_path = f"gs://{BUCKET_NAME}/bronze/weather/backfill_{chunk_start}_{chunk_end}.parquet"
-    combined.to_parquet(gcs_path, index=False)
-    logger.info(f"✅ Written {len(combined):,} weather rows → {gcs_path}")
+    path = write_bronze(combined, f"bronze/weather/backfill_{chunk_start}_{chunk_end}.parquet")
+    logger.info(f"✅ Written {len(combined):,} weather rows → {path}")
 
 
 # ── DAG DEFINITION ────────────────────────────────────────────────────────────
@@ -237,7 +222,7 @@ with DAG(
     )
 
     # =========================================================================
-    # PHASE 1 — BRONZE: Fetch all weekly chunks from EPIAS API → GCS
+    # PHASE 1 — BRONZE: Fetch all weekly chunks from EPIAS API → Bronze
     # Per-source chunks run sequentially; sources run in parallel (throttled)
     # =========================================================================
     bronze_last_tasks: dict[str, PythonOperator] = {}
@@ -273,7 +258,7 @@ with DAG(
     # Runs in parallel with EPIAS bronze chunks. Each chunk is independent.
     # Skipped when backfill_sources_filter is set to something that doesn't
     # include "weather" — avoids re-running an already-complete weather
-    # backfill just because another source (e.g. dams) is being targeted.
+    # backfill just because another source (e.g. outages) is being targeted.
     # =========================================================================
     weather_last_task = None
     _run_weather = not BACKFILL_SOURCES_FILTER or "weather" in BACKFILL_SOURCES_FILTER
@@ -289,11 +274,8 @@ with DAG(
             weather_last_task = wt
 
     # =========================================================================
-    # PHASE 2 — SILVER (consolidated — ADR-0003): every source (+ weather, if
-    # included) grouped into DATAPROC_POOL_SIZE Dataproc batches, each running
-    # its sources sequentially in one shared Spark session, instead of one
-    # batch (and one ~3-4 min Dataproc cold start) per source. --backfill flag
-    # → BaseEpiasSparkJob reads backfill_*.parquet + overwrites Silver partitions.
+    # PHASE 2 — SILVER: one DuckDB pass over every source's backfill_*.parquet;
+    # --backfill partitions rows by their own date and overwrites those days.
     # =========================================================================
     bronze_dep_tasks = dict(bronze_last_tasks)
     all_backfill_keys = list(BACKFILL_SOURCES.keys())
@@ -301,45 +283,18 @@ with DAG(
         bronze_dep_tasks["weather"] = weather_last_task
         all_backfill_keys.append("weather")
 
-    silver_batch_tasks = []
-    for i, group in enumerate(group_sources(all_backfill_keys)):
-        batch_t = make_silver_batch_task(
-            f"silver_batch_backfill_{i}", group, ["1970-01-01", "--backfill"]
-        )
-        for key in group:
-            bronze_dep_tasks[key] >> batch_t
-        silver_batch_tasks.append(batch_t)
+    silver_backfill = make_silver_task("silver_backfill", all_backfill_keys, "1970-01-01", backfill=True)
+    for t in bronze_dep_tasks.values():
+        t >> silver_backfill
 
     # =========================================================================
-    # PHASE 3 — BQ BRIDGE: Register / refresh Silver external tables in BigQuery
-    # Runs once after ALL Silver batches (EPIAS + weather) complete
+    # PHASE 3 — GOLD: dbt rebuild (every model is a full table rebuild on DuckDB)
     # =========================================================================
-    register_bq_tables = BashOperator(
-        task_id="register_silver_external_tables",
-        bash_command="python /opt/airflow/src/load_to_bigquery.py",
-    )
-
-    for batch_t in silver_batch_tasks:
-        batch_t >> register_bq_tables
-
-    # =========================================================================
-    # PHASE 4 — GOLD: dbt rebuild
-    #
-    # Default (full_refresh=True): DROP + CREATE every Gold table so the full
-    # historical Silver dataset is reflected.  Use this on the first real backfill.
-    #
-    # Repair mode (full_refresh=False): regular incremental run — tables are NOT
-    # dropped, so the Streamlit dashboard stays live while specific models are fixed.
-    # Trigger with: Airflow UI → "Trigger DAG w/ config" → {"full_refresh": false}
-    # =========================================================================
-    _fr_flag    = "{{ '--full-refresh ' if dag_run.conf.get('full_refresh', True) else '' }}"
     _excl_list  = " ".join(DBT_EXCLUDE_PENDING_BACKFILL)
     run_dbt_backfill = BashOperator(
-        task_id="run_dbt_full_refresh",
-        bash_command=(
-            f"cd /opt/airflow/epias_dbt && dbt run --profiles-dir . --target prod "
-            f"{_fr_flag}--exclude {_excl_list}"
-        ),
+        task_id="run_dbt",
+        bash_command=f"cd /opt/airflow/epias_dbt && dbt run --profiles-dir . --exclude {_excl_list}",
+        pool=LAKE_POOL,
     )
 
-    register_bq_tables >> run_dbt_backfill
+    silver_backfill >> run_dbt_backfill

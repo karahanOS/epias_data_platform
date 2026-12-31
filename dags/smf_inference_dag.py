@@ -1,19 +1,18 @@
 """
 smf_inference_dag.py — Hourly SMF Inference DAG
 ==================================================
-Runs every hour. Loads pre-trained direction+price models from GCS, predicts
+Runs after every hourly dbt build. Loads the direction model from LAKE_ROOT/models, predicts
 SMF (and system direction) for every newly-settled and genuinely-future hour,
-writes results to BigQuery (gold_smf_predictions / gold_smf_forward_predictions).
-Completely independent from the main medallion pipeline DAG — mirrors
-ptf_inference_dag.py exactly.
+writes results to DuckDB (gold_smf_predictions / gold_smf_forward_predictions).
+No build, no forecast: a failed build sends its own email.
 
 2026-08-21: added run_smf_trading_signal (ADR-08's smf_trading_signal.py),
 chained after run_smf_inference. Found completely un-scheduled — a
 manual-only script (`python src/smf_trading_signal.py`), apparently run
 once when ADR-08 was built and never since, so gold_smf_trading_backtest
 had gone 4 days stale before anyone noticed via the dashboard. It only
-reads BigQuery (gold_smf_predictions/stg_smf/stg_pricing/
-mart_gip_hourly_reference, no GCS/Dataproc dependency) and WRITE_TRUNCATEs
+reads gold_smf_predictions/stg_smf/stg_pricing/mart_gip_hourly_reference
+and replaces
 the whole backtest table every run (~9s observed) — cheap enough to run
 every hour right after the predictions it depends on are refreshed,
 rather than on some coarser, easier-to-forget-about schedule.
@@ -21,9 +20,10 @@ rather than on some coarser, easier-to-forget-about schedule.
 import logging
 import sys
 from datetime import datetime, timedelta
-from airflow import DAG
+from airflow import DAG, Dataset
 from airflow.operators.bash import BashOperator
 from airflow.operators.python import PythonOperator
+from epias_sources import LAKE_POOL, SMF_FEATURES_URI
 
 sys.path.insert(0, "/opt/airflow/src")
 
@@ -45,14 +45,13 @@ def check_smf_freshness_callable(**context) -> None:
     hasn't been written to recently. Deliberately reads the table directly
     rather than trusting upstream task state -- the whole point is to catch
     staleness that isn't a task failure/hang."""
-    from config import get_bq_client, GCP_PROJECT_ID as PROJECT, BQ_GOLD_DATASET as GOLD
+    from config import db
 
-    client = get_bq_client()
-    df = client.query(f"""
-        SELECT TIMESTAMP_DIFF(CURRENT_TIMESTAMP(), MAX(snapshotted_at), MINUTE) AS lag_minutes
-        FROM `{PROJECT}.{GOLD}.gold_smf_forward_snapshot`
-    """).to_dataframe()
-    lag_minutes = df["lag_minutes"].iloc[0]
+    with db(read_only=True) as con:
+        lag_minutes = con.execute("""
+            SELECT date_diff('minute', MAX(snapshotted_at), CURRENT_TIMESTAMP) AS lag_minutes
+            FROM gold_smf_forward_snapshot
+        """).fetchone()[0]
     logger.info(f"gold_smf_forward_snapshot freshness: last write {lag_minutes} min ago "
                 f"(threshold {FRESHNESS_THRESHOLD_MINUTES} min)")
 
@@ -61,7 +60,7 @@ def check_smf_freshness_callable(**context) -> None:
             f"🚨 gold_smf_forward_snapshot is stale: last write {lag_minutes} min ago "
             f"(threshold {FRESHNESS_THRESHOLD_MINUTES} min). smf_hourly_inference may be "
             f"stuck, failing silently, or blocked upstream (check EPIAS SMF publication, "
-            f"GCS billing status, Airflow scheduler health)."
+            f"Airflow scheduler health)."
         )
 
 # 2026-09-01: added execution_timeout/dagrun_timeout after a real ~8h outage
@@ -96,7 +95,8 @@ with DAG(
     dag_id="smf_hourly_inference",
     default_args=default_args,
     start_date=datetime(2026, 1, 1),
-    schedule_interval="0 * * * *",   # Every hour on the hour
+    # Right after the hourly dbt build. On a clock schedule it ran before the build, on hour-old data.
+    schedule=[Dataset(SMF_FEATURES_URI)],
     catchup=False,
     max_active_runs=1,
     dagrun_timeout=timedelta(hours=1),
@@ -106,12 +106,14 @@ with DAG(
     run_inference = BashOperator(
         task_id="run_smf_inference",
         bash_command="python /opt/airflow/src/smf_inference.py",
+        pool=LAKE_POOL,
     )
 
     run_trading_signal = BashOperator(
         task_id="run_smf_trading_signal",
         bash_command="python /opt/airflow/src/smf_trading_signal.py",
         execution_timeout=timedelta(minutes=10),
+        pool=LAKE_POOL,
     )
 
     check_freshness = PythonOperator(
@@ -120,4 +122,14 @@ with DAG(
         execution_timeout=timedelta(minutes=5),
     )
 
+    # Dashboard (Streamlit Cloud) reads these Parquet copies from R2, never epias.duckdb.
+    # all_done: publish whatever is there even if the signal step failed.
+    publish_dashboard = BashOperator(
+        task_id="publish_dashboard",
+        bash_command="python /opt/airflow/src/publish_dashboard.py",
+        execution_timeout=timedelta(minutes=10),
+        trigger_rule="all_done",
+    )
+
     run_inference >> run_trading_signal >> check_freshness
+    run_trading_signal >> publish_dashboard

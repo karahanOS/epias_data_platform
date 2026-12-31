@@ -47,7 +47,7 @@ if not _CATBOOST_AVAILABLE:
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__)))
 
-from config import GCP_PROJECT_ID as PROJECT_ID, BQ_GOLD_DATASET as DATASET_ID, get_bq_client
+from config import db
 from smf_features import build_smf_features, DIRECTION_FEATURE_COLS, DIRECTION_CLASSES
 
 warnings.filterwarnings("ignore")
@@ -60,15 +60,15 @@ RESULTS_PATH = "models/smf_direction_model_comparison_results.csv"
 # ── DATA ──────────────────────────────────────────────────────────────────────
 
 def load_data() -> pd.DataFrame:
-    logger.info("Loading data from BigQuery...")
-    client = get_bq_client()
-    query = f"""
+    logger.info("Loading data from DuckDB...")
+    query = """
         SELECT *
-        FROM `{PROJECT_ID}.{DATASET_ID}.mart_smf_lag_features`
+        FROM mart_smf_lag_features
         WHERE date IS NOT NULL AND smf_try IS NOT NULL
         ORDER BY date, hour
     """
-    df = client.query(query).to_dataframe()
+    with db(read_only=True) as con:
+        df = con.execute(query).df()
 
     if "datetime" in df.columns:
         df["datetime"] = pd.to_datetime(df["datetime"], utc=True).dt.tz_localize(None)

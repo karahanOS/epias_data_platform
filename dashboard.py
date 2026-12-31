@@ -10,13 +10,11 @@ Sayfalar:
   4. 📊 GÖP Piyasa Hacimleri     — mart_gop_volume_analysis + mart_merit_order
   5. 🔋 Arz-Talep & Residual Yük — mart_supply_demand + mart_forecasted_residual_load + mart_ptf_drivers
   6. 🚨 Arz Şoku & Risk          — mart_supply_shock_index
-  7. 🔋 SMF Tahmin & ML          — mart_smf_lag_features + gold_smf_predictions (2-stage: yön + fiyat)
-  8. 🌿 Lisanssız Üretim (YEKDEM)— mart_unlicensed_impact
+  7. 🔋 SMF Tahmin & ML          — mart_smf_lag_features + gold_smf_predictions (yön + fiyat modeli)
 """
 
 import decimal as _decimal
 import os
-import sys
 import logging
 import numpy as np
 import pandas as pd
@@ -24,21 +22,20 @@ import plotly.express as px
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import streamlit as st
-from google.cloud import bigquery, storage
-from google.api_core.exceptions import NotFound as BQNotFound
+import duckdb
+
+from src.settlement import expected_settlement
 
 logger = logging.getLogger(__name__)
 
 # ── CONSTANTS ─────────────────────────────────────────────────────────────────
-# Import shared GCP config so dashboard stays in sync with the pipeline.
-# Falls back to env-var defaults when running outside the container (local dev).
-try:
-    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "src"))
-    from config import GCP_PROJECT_ID as PROJECT, BQ_GOLD_DATASET as DATASET, GCS_BUCKET
-except ImportError:
-    PROJECT = os.getenv("GCP_PROJECT_ID", "epias-data-platform")
-    DATASET = os.getenv("BQ_GOLD_DATASET", "epias_gold")
-    GCS_BUCKET = os.getenv("GCS_BUCKET", "epias-data-lake")
+# Where src/publish_dashboard.py put one Parquet file per table: r2://bucket/prefix
+# (Streamlit Cloud, with R2 read keys in st.secrets) or a local folder (dev).
+def _setting(key: str, default: str = "") -> str:
+    try:
+        return st.secrets.get(key) or os.getenv(key, default)
+    except Exception:  # no secrets.toml locally
+        return os.getenv(key, default)
 
 # ── PAGE CONFIG ───────────────────────────────────────────────────────────────
 st.set_page_config(
@@ -114,15 +111,13 @@ _DARK_AXIS = dict(gridcolor="rgba(255,255,255,0.05)")
 MONTHS_TR = {1:"Oca",2:"Şub",3:"Mar",4:"Nis",5:"May",6:"Haz",
              7:"Tem",8:"Ağu",9:"Eyl",10:"Eki",11:"Kas",12:"Ara"}
 
-# BigQuery EXTRACT(DAYOFWEEK) → 1=Sun … 7=Sat
+# EXTRACT(DAYOFWEEK)+1 in the SQL below → 1=Sun … 7=Sat (DuckDB itself is 0=Sun)
 DOW_TR = {1:"Paz", 2:"Pzt", 3:"Sal", 4:"Çar", 5:"Per", 6:"Cum", 7:"Cmt"}
 
 # Regulatory / threshold constants — update here when regulations change
 PTF_CAP_TRY         = 4_500  # EPDK cap effective 2026-04-04
-SUPPLY_SHOCK_THRESH = 0.1
+SUPPLY_SHOCK_THRESH = 0.2  # outage MWh / available MWh; about 9% of days since 2023 exceed it
 ARBITRAGE_HI_THRESH = 0.05
-HYDRO_STRESS_CRISIS = 0.25
-HYDRO_STRESS_WARN   = 0.50
 
 
 def _v(val, default: float = 0.0) -> float:
@@ -140,39 +135,45 @@ def dark(fig, height=420, **extra):
     fig.update_layout(**DARK_LAYOUT, height=height, xaxis=xaxis, yaxis=yaxis, **extra)
     return fig
 
-# ── BIGQUERY ──────────────────────────────────────────────────────────────────
-@st.cache_resource
-def get_client():
-    try:
-        from google.oauth2 import service_account
-        creds = service_account.Credentials.from_service_account_info(
-            st.secrets["gcp_service_account"]
-        )
-        return bigquery.Client(project=PROJECT, credentials=creds)
-    except Exception:
-        return bigquery.Client(project=PROJECT)
+# ── DATA (DuckDB, in memory) ──────────────────────────────────────────────────
+# shortcut: the publisher overwrites files one by one, so a reload that lands mid-publish
+# can mix two consecutive hours' tables; harmless for this dashboard, fix with a
+# versioned prefix if a page ever joins tables that must agree exactly.
+@st.cache_resource(ttl=3600, show_spinner="Veri yükleniyor...")
+def get_db() -> duckdb.DuckDBPyConnection:
+    root = _setting("DASHBOARD_DATA").rstrip("/")
+    con = duckdb.connect()
+    con.execute("SET TimeZone = 'UTC'")
+    if root.startswith("r2://"):
+        con.execute("CREATE SECRET (TYPE r2, KEY_ID ?, SECRET ?, ACCOUNT_ID ?)",
+                    [_setting("R2_ACCESS_KEY_ID"), _setting("R2_SECRET_ACCESS_KEY"), _setting("R2_ACCOUNT_ID")])
+    for (path,) in con.execute("SELECT file FROM glob(?)", [f"{root}/*.parquet"]).fetchall():
+        name = os.path.basename(path).removesuffix(".parquet")
+        con.execute(f'CREATE TABLE "{name}" AS FROM read_parquet(?)', [path])
+    return con
 
-@st.cache_resource
-def get_gcs_client():
-    try:
-        from google.oauth2 import service_account
-        creds = service_account.Credentials.from_service_account_info(
-            st.secrets["gcp_service_account"]
-        )
-        return storage.Client(project=PROJECT, credentials=creds)
-    except Exception:
-        return storage.Client(project=PROJECT)
+def _run(sql: str) -> pd.DataFrame:
+    return get_db().cursor().execute(sql).df()  # cursor(): one per call, the connection is shared across sessions
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def load_shap_importance(blob_path: str) -> pd.DataFrame:
-    """Fetch a SHAP importance CSV straight from GCS (written by the relevant
-    trainer's weekly retrain via upload_to_gcs) instead of reading a committed
-    models/ directory file, which nothing ever refreshes after the initial
-    commit. smf_trainer.py writes models/smf_direction_importance.csv and
-    models/smf_price_importance.csv."""
-    import io
-    blob = get_gcs_client().bucket(GCS_BUCKET).blob(blob_path)
-    return pd.read_csv(io.BytesIO(blob.download_as_bytes()))
+def load_shap_importance(table: str) -> pd.DataFrame:
+    """SHAP importance CSV written by smf_trainer.py's weekly retrain, published as a table."""
+    return _run(f"FROM {table}")
+
+def direction_hit_rate(df: pd.DataFrame) -> np.ndarray:
+    """How often a direction forecast with these probabilities really comes true.
+    The model's own percentage is too high: at "75%" it was right 71% of the time.
+    Measured on 3,600 unseen hours, each forecast 2-12h ahead, Aug-Dec 2026.
+    shortcut: fixed table, measure again when the model's inputs or type change."""
+    raw = df[["proba_energy_deficit", "proba_energy_surplus", "proba_in_balance"]].astype(float).max(axis=1)
+    hit = np.interp(raw, [0.48, 0.55, 0.65, 0.75, 0.85, 0.92], [0.42, 0.50, 0.61, 0.71, 0.83, 0.94])
+    return np.where(df["predicted_direction"] == "IN_BALANCE", 0.17, np.where(raw.isna(), np.nan, hit))
+
+def direction_label(df: pd.DataFrame) -> np.ndarray:
+    """Açık / Fazla, or Kararsız where such forecasts come true less than 60% of the time.
+    On unseen hours that is a third of the hours 2h ahead, and the rest are 76% right."""
+    return np.where(direction_hit_rate(df) < 0.60, "Kararsız", df["predicted_direction"].map(
+        {"ENERGY_DEFICIT": "Açık", "ENERGY_SURPLUS": "Fazla", "IN_BALANCE": "Dengede"}))
 
 # NOT persist="disk": Streamlit silently ignores ttl for persisted caches (logs
 # "Persistent cached functions currently don't support TTL"), so a disk-backed
@@ -182,10 +183,10 @@ def load_shap_importance(blob_path: str) -> pd.DataFrame:
 # latest day days after Aug 14 was already in BigQuery). Memory-only + a real
 # ttl still caps BigQuery cost to one call/hour per distinct query, it just
 # also actually expires.
-@st.cache_data(ttl=3600, show_spinner="BigQuery sorgulanıyor...")
+@st.cache_data(ttl=3600, show_spinner="Sorgulanıyor...")
 def query(sql: str) -> pd.DataFrame:
     try:
-        df = get_client().query(sql).to_dataframe()
+        df = _run(sql)
         # ── Numeric type normalisation ────────────────────────────────────────
         # BigQuery returns three flavours of numeric that need fixing:
         #
@@ -214,7 +215,7 @@ def query(sql: str) -> pd.DataFrame:
                 if not first_valid.empty and isinstance(first_valid.iloc[0], _decimal.Decimal):
                     df[col] = pd.to_numeric(s, errors="coerce")
         return df
-    except BQNotFound:
+    except duckdb.CatalogException:
         # Table doesn't exist yet — expected for tables populated by scheduled jobs
         # (e.g. gold_smf_predictions before the first inference run).
         # Return empty silently; callers show context-appropriate messages.
@@ -224,22 +225,23 @@ def query(sql: str) -> pd.DataFrame:
         return pd.DataFrame()
 
 def tbl(mart: str) -> str:
-    return f"`{PROJECT}.{DATASET}.{mart}`"
+    return mart
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def _query_noerr(sql: str) -> pd.DataFrame:
-    """Run a BQ query silently — no st.error() on failure.
+    """Run a query silently — no st.error() on failure.
 
     Used as a schema-probe before a graceful fallback; cached at the same
-    TTL as query() so one BQ call per hour rather than one per render.
+    TTL as query() so one call per hour rather than one per render.
     """
     try:
-        df = get_client().query(sql).to_dataframe()
+        df = _run(sql)
         for col in df.select_dtypes(include="number").columns:
             if pd.api.types.is_extension_array_dtype(df[col].dtype):
                 df[col] = pd.to_numeric(df[col], errors="coerce")
         return df
-    except Exception:
+    except Exception as e:
+        logger.info("schema probe failed, using fallback: %s", e)
         return pd.DataFrame()
 
 # ── DATA FRESHNESS ────────────────────────────────────────────────────────────
@@ -276,13 +278,11 @@ with st.sidebar:
         "🚨 Arz Şoku & Risk",
         "🔋 SMF Tahmin & ML",
         "💰 Trading Sinyalleri",
-        "🌿 Lisanssız Üretim (YEKDEM)",
         "⚡ GİP & Hava Durumu",
         "🏭 Üretim Planı (KGÜP vs KUDÜP)",
         "🔥 PTF Tavan & Minimum Analizi",
         "📈 Çapraz Piyasa Arbitraj",
         "⚡ RES Öngörü Hatası",
-        "💧 Hidrolik & Baraj",
         "⏰ Vardiya Optimizasyonu",
     ], label_visibility="collapsed")
 
@@ -311,7 +311,7 @@ with st.sidebar:
     st.markdown(
         f"<div style='font-size:.7rem;color:#64748b;margin-top:8px;'>"
         f"🕐 Son veri: <b style='color:#10b981'>{_last_updated}</b><br>"
-        f"Kaynak: EPIAŞ Şeffaflık Platformu<br>Pipeline: Airflow → Spark → dbt → BQ"
+        f"Kaynak: EPIAŞ Şeffaflık Platformu<br>Pipeline: Airflow → DuckDB → dbt"
         f"</div>", unsafe_allow_html=True
     )
 
@@ -494,7 +494,7 @@ elif page == "⚖️ Fiyat Analizi":
                cap_proximity_pct, is_zero_price,
                EXTRACT(YEAR FROM date)      AS year,
                EXTRACT(MONTH FROM date)     AS month,
-               EXTRACT(DAYOFWEEK FROM date) AS day_of_week
+               EXTRACT(DAYOFWEEK FROM date) + 1 AS day_of_week
         FROM {tbl('mart_price_analysis')}
         WHERE EXTRACT(YEAR FROM date) = {sel_year}{_month_filter}
         ORDER BY date, hour
@@ -503,7 +503,7 @@ elif page == "⚖️ Fiyat Analizi":
         SELECT date, hour, ptf_try, smf_try, price_spread, season,
                EXTRACT(YEAR FROM date)      AS year,
                EXTRACT(MONTH FROM date)     AS month,
-               EXTRACT(DAYOFWEEK FROM date) AS day_of_week
+               EXTRACT(DAYOFWEEK FROM date) + 1 AS day_of_week
         FROM {tbl('mart_price_analysis')}
         WHERE EXTRACT(YEAR FROM date) = {sel_year}{_month_filter}
         ORDER BY date, hour
@@ -520,7 +520,7 @@ elif page == "⚖️ Fiyat Analizi":
 
     if _price_fallback:
         st.info(
-            "ℹ️  `price_block` ve tavan analizi sütunları henüz BigQuery'de mevcut değil — "
+            "ℹ️  `price_block` ve tavan analizi sütunları henüz veritabanında mevcut değil — "
             "temel analiz gösteriliyor.  "
             "Tam görünüm için dbt'yi yeniden derleyin:  \n"
             "```\ncd epias_dbt && dbt run --full-refresh --select mart_price_analysis\n```"
@@ -654,10 +654,10 @@ elif page == "⚖️ Fiyat Analizi":
                 name="Ort PTF", line=dict(color="#00d4ff", width=1.5)))
             fig_settle.add_trace(go.Scatter(
                 x=daily_settle["date"], y=daily_settle["deficit"],
-                name="Açık Takas (×1.03)", line=dict(color="#ef4444", width=1.5, dash="dot")))
+                name="Açık dengesizlik fiyatı", line=dict(color="#ef4444", width=1.5, dash="dot")))
             fig_settle.add_trace(go.Scatter(
                 x=daily_settle["date"], y=daily_settle["surplus"],
-                name="Fazla Takas (×0.97)", line=dict(color="#10b981", width=1.5, dash="dot")))
+                name="Fazla dengesizlik fiyatı", line=dict(color="#10b981", width=1.5, dash="dot")))
             fig_settle.add_hline(y=PTF_CAP_TRY, line_dash="dash", line_color="#f59e0b",
                 annotation_text=f"Tavan {PTF_CAP_TRY:,} TL", annotation_font_color="#f59e0b")
             dark(fig_settle, height=380,
@@ -751,9 +751,9 @@ elif page == "🌱 Üretim & Yenilenebilir":
             ORDER BY date, hour
         """)
         df_ren = query(f"""
-            SELECT date, hour, ptf_try, licensed_renewable_mwh, total_unlicensed_mwh,
+            SELECT date, hour, ptf_try, licensed_renewable_mwh,
                    total_green_energy_mwh, residual_load_mwh, total_demand_mwh,
-                   SAFE_DIVIDE(total_green_energy_mwh, total_demand_mwh) AS renewable_ratio,
+                   total_green_energy_mwh / NULLIF(total_demand_mwh, 0) AS renewable_ratio,
                    EXTRACT(YEAR FROM date) AS year
             FROM {tbl('mart_renawable_impact')}
             WHERE EXTRACT(YEAR FROM date) = {sel_year}{_month_filter}
@@ -1262,19 +1262,19 @@ elif page == "🚨 Arz Şoku & Risk":
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# PAGE 7 — SMF TAHMİN & ML (2 aşamalı: yön sınıflandırıcı + fiyat regresörü)
+# PAGE 7 — SMF TAHMİN & ML (yön + fiyat modeli)
 # ══════════════════════════════════════════════════════════════════════════════
 elif page == "🔋 SMF Tahmin & ML":
     st.markdown("""
     <div class='page-header'>
         <span class='badge'>ML</span>
-        <h1>SMF Tahmin Modeli — Yön + Fiyat (2 Aşamalı)</h1>
-        <p>CatBoost (yön) + XGBoost (fiyat) backtesting, 5h/24h/168h lag korelasyonları ve feature importance</p>
+        <h1>SMF Tahmini — Sistem Yönü + Fiyat</h1>
+        <p>Yön: CatBoost modeli · Fiyat: 12 saate kadar model ve yöne göre aralık, sonrası GİP fiyatı · backtesting, 8h/24h/168h lag korelasyonları ve feature importance</p>
     </div>""", unsafe_allow_html=True)
 
     df_lag = query(f"""
         SELECT date, hour, smf_try, system_direction,
-               smf_try_lag_5h, smf_try_lag_24h, smf_try_lag_168h, smf_rolling_avg_24h,
+               smf_try_lag_8h, smf_try_lag_24h, smf_try_lag_168h, smf_rolling_avg_24h,
                EXTRACT(YEAR FROM date) AS year
         FROM {tbl('mart_smf_lag_features')}
         WHERE EXTRACT(YEAR FROM date) = {sel_year}{_month_filter}
@@ -1285,10 +1285,11 @@ elif page == "🔋 SMF Tahmin & ML":
     # where the price is already settled, purely to measure accuracy against
     # ground truth. It can never contain a genuinely future prediction.
     df_pred = query(f"""
-        SELECT predicted_date, hour, predicted_smf, predicted_direction,
+        SELECT predicted_date, hour, predicted_smf, smf_low, smf_high, last_trade_smf,
+               deficit_low, deficit_high, surplus_low, surplus_high, predicted_direction,
                proba_energy_deficit, proba_energy_surplus, proba_in_balance
         FROM {tbl('gold_smf_predictions')}
-        WHERE predicted_date >= DATE_SUB(CURRENT_DATE(), INTERVAL 90 DAY)
+        WHERE predicted_date >= CURRENT_DATE - INTERVAL 90 DAY
         ORDER BY predicted_date, hour
     """)
     if not df_pred.empty:
@@ -1299,7 +1300,7 @@ elif page == "🔋 SMF Tahmin & ML":
     # "Locked" (frozen) is decided purely by whether a row exists in
     # gold_smf_forward_snapshot — that table is written once per (date,
     # hour), the first time smf_inference.py's run_forward_forecast() sees
-    # that hour at <=FORWARD_SNAPSHOT_LEAD_HOURS (1h) wall-clock lead time
+    # that hour at <=FORWARD_SNAPSHOT_LEAD_HOURS (2h) wall-clock lead time
     # from now (see write_fixed_horizon_snapshot() in smf_inference.py), and
     # never overwritten since. Falls back to the live, continuously-refreshed
     # gold_smf_forward_predictions only when no snapshot has landed yet for
@@ -1311,45 +1312,45 @@ elif page == "🔋 SMF Tahmin & ML":
     # after confirming the S-anchor was wrong in principle (real trading
     # happens continuously, it doesn't wait for SMF to publish). See
     # smf_inference.py's FORWARD_SNAPSHOT_LEAD_HOURS comment for the full
-    # story. Net effect: exactly the next hour freezes, 2+ hours out stays
-    # live.
+    # story. 2026-12-30: 2h, before GİP closes. Net effect: the next two hours
+    # are frozen, later hours stay live.
     df_window = query(f"""
         WITH spine AS (
-            -- TIMESTAMP_TRUNC(..., HOUR) first -- CURRENT_TIMESTAMP() carries
+            -- date_trunc('hour', ...) first -- CURRENT_TIMESTAMP carries
             -- the current second, so an un-truncated anchor produces spine
             -- points like 12:41:06 instead of 12:00:00, off the clean
             -- (date, hour) grain every joined table actually uses.
-            SELECT ts AS datetime
-            FROM UNNEST(GENERATE_TIMESTAMP_ARRAY(
-                TIMESTAMP_SUB(TIMESTAMP_TRUNC(CURRENT_TIMESTAMP(), HOUR), INTERVAL 7 HOUR),
-                TIMESTAMP_ADD(TIMESTAMP_TRUNC(CURRENT_TIMESTAMP(), HOUR), INTERVAL 16 HOUR),
+            SELECT generate_series AS datetime
+            FROM generate_series(
+                date_trunc('hour', CURRENT_TIMESTAMP) - INTERVAL 7 HOUR,
+                date_trunc('hour', CURRENT_TIMESTAMP) + INTERVAL 16 HOUR,
                 INTERVAL 1 HOUR
-            )) AS ts
+            )
         ),
         spine_keyed AS (
             SELECT
                 datetime,
-                DATE(datetime, 'Asia/Istanbul') AS date,
-                EXTRACT(HOUR FROM DATETIME(datetime, 'Asia/Istanbul')) AS hour
+                CAST(timezone('Europe/Istanbul', datetime) AS DATE) AS date,
+                EXTRACT(HOUR FROM timezone('Europe/Istanbul', datetime)) AS hour
             FROM spine
         ),
         real AS (
             SELECT date, hour, datetime, smf_try AS actual_value
             FROM {tbl('mart_smf_realized')}
-            WHERE date BETWEEN DATE_SUB(CURRENT_DATE('Asia/Istanbul'), INTERVAL 1 DAY)
-                            AND DATE_ADD(CURRENT_DATE('Asia/Istanbul'), INTERVAL 1 DAY)
+            WHERE date BETWEEN CAST(timezone('Europe/Istanbul', CURRENT_TIMESTAMP) AS DATE) - INTERVAL 1 DAY
+                            AND CAST(timezone('Europe/Istanbul', CURRENT_TIMESTAMP) AS DATE) + INTERVAL 1 DAY
         ),
         snapshot AS (
-            SELECT predicted_date AS date, hour, predicted_smf AS snapshot_value
+            SELECT *, predicted_date AS date, predicted_smf AS snapshot_value
             FROM {tbl('gold_smf_forward_snapshot')}
-            WHERE predicted_date BETWEEN DATE_SUB(CURRENT_DATE('Asia/Istanbul'), INTERVAL 1 DAY)
-                                      AND DATE_ADD(CURRENT_DATE('Asia/Istanbul'), INTERVAL 1 DAY)
+            WHERE predicted_date BETWEEN CAST(timezone('Europe/Istanbul', CURRENT_TIMESTAMP) AS DATE) - INTERVAL 1 DAY
+                                      AND CAST(timezone('Europe/Istanbul', CURRENT_TIMESTAMP) AS DATE) + INTERVAL 1 DAY
         ),
         live AS (
-            SELECT predicted_date AS date, hour, predicted_smf AS live_value
+            SELECT *, predicted_date AS date, predicted_smf AS live_value
             FROM {tbl('gold_smf_forward_predictions')}
-            WHERE predicted_date BETWEEN DATE_SUB(CURRENT_DATE('Asia/Istanbul'), INTERVAL 1 DAY)
-                                      AND DATE_ADD(CURRENT_DATE('Asia/Istanbul'), INTERVAL 1 DAY)
+            WHERE predicted_date BETWEEN CAST(timezone('Europe/Istanbul', CURRENT_TIMESTAMP) AS DATE) - INTERVAL 1 DAY
+                                      AND CAST(timezone('Europe/Istanbul', CURRENT_TIMESTAMP) AS DATE) + INTERVAL 1 DAY
         )
         SELECT
             sp.datetime, sp.date, sp.hour,
@@ -1372,9 +1373,17 @@ elif page == "🔋 SMF Tahmin & ML":
             -- value instead of dropping it — that's the actual point of a
             -- forecast-vs-actual comparison.
             COALESCE(sn.snapshot_value, lv.live_value) AS predicted_value,
+            CASE WHEN sn.snapshot_value IS NOT NULL THEN sn.deficit_low ELSE lv.deficit_low END AS deficit_low,
+            CASE WHEN sn.snapshot_value IS NOT NULL THEN sn.deficit_high ELSE lv.deficit_high END AS deficit_high,
+            CASE WHEN sn.snapshot_value IS NOT NULL THEN sn.surplus_low ELSE lv.surplus_low END AS surplus_low,
+            CASE WHEN sn.snapshot_value IS NOT NULL THEN sn.surplus_high ELSE lv.surplus_high END AS surplus_high,
+            COALESCE(sn.predicted_direction, lv.predicted_direction) AS predicted_direction,
+            COALESCE(sn.proba_energy_deficit, lv.proba_energy_deficit) AS proba_energy_deficit,
+            COALESCE(sn.proba_energy_surplus, lv.proba_energy_surplus) AS proba_energy_surplus,
+            COALESCE(sn.proba_in_balance, lv.proba_in_balance) AS proba_in_balance,
             -- An hour that has already started can no longer be "live" in
             -- any real sense: extract_forward_features() (smf_inference.py)
-            -- only re-predicts hours with `datetime > CURRENT_TIMESTAMP()`,
+            -- only re-predicts hours with `datetime > CURRENT_TIMESTAMP`,
             -- so a past hour's row in gold_smf_forward_predictions is just a
             -- stale leftover from before it became past, frozen in practice
             -- even without a formal gold_smf_forward_snapshot row for it (a
@@ -1384,7 +1393,7 @@ elif page == "🔋 SMF Tahmin & ML":
             -- Treat "already past" as frozen regardless of source so the
             -- tooltip never claims a bygone hour "can still change."
             CASE WHEN sn.snapshot_value IS NOT NULL THEN 'snapshot'
-                 WHEN sp.datetime <= CURRENT_TIMESTAMP() THEN 'snapshot'
+                 WHEN sp.datetime <= CURRENT_TIMESTAMP THEN 'snapshot'
                  ELSE 'live'
             END AS predicted_source
         FROM spine_keyed sp
@@ -1412,7 +1421,7 @@ elif page == "🔋 SMF Tahmin & ML":
 
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Ort SMF", f"{dfy['smf_try'].mean():,.2f} TL")
-    c2.metric("T-5h Korel.", f"{dfy['smf_try'].corr(dfy['smf_try_lag_5h']):.3f}",
+    c2.metric("T-8h Korel.", f"{dfy['smf_try'].corr(dfy['smf_try_lag_8h']):.3f}",
               help="2026-08-15 aynı-gün SMF düzeltmesiyle mümkün olan taze sinyal — bkz. epias_client.py _safe_end_iso")
     c3.metric("T-24h Korel.", f"{dfy['smf_try'].corr(dfy['smf_try_lag_24h']):.3f}")
     c4.metric("T-168h Korel.", f"{dfy['smf_try'].corr(dfy['smf_try_lag_168h']):.3f}")
@@ -1422,12 +1431,12 @@ elif page == "🔋 SMF Tahmin & ML":
     col_5h, col_24h, col_168h = st.columns(3)
 
     with col_5h:
-        fig = px.scatter(dfy.dropna(subset=["smf_try_lag_5h"]).sample(
-                min(3000, dfy["smf_try_lag_5h"].notna().sum()), random_state=42),
-            x="smf_try_lag_5h", y="smf_try", opacity=0.4, trendline="ols",
+        fig = px.scatter(dfy.dropna(subset=["smf_try_lag_8h"]).sample(
+                min(3000, dfy["smf_try_lag_8h"].notna().sum()), random_state=42),
+            x="smf_try_lag_8h", y="smf_try", opacity=0.4, trendline="ols",
             color_discrete_sequence=["#22d3ee"],
-            title="SMF(t) vs SMF(t-5h) — Taze Sinyal",
-            labels={"smf_try_lag_5h": "SMF t-5h (TL/MWh)", "smf_try": "SMF t (TL/MWh)"})
+            title="SMF(t) vs SMF(t-8h) — Taze Sinyal",
+            labels={"smf_try_lag_8h": "SMF t-8h (TL/MWh)", "smf_try": "SMF t (TL/MWh)"})
         dark(fig)
         st.plotly_chart(fig, use_container_width=True, key="smf_ml_lag5")
 
@@ -1483,6 +1492,20 @@ elif page == "🔋 SMF Tahmin & ML":
                 hovertemplate="%{x|%d %b %H:%M}<br>%{y:,.0f} TL/MWh<extra></extra>",
             ))
         if not df_pred_line.empty:
+            # Shaded: the range of the predicted direction. The hover text shows both.
+            for _side, _fill in [("high", None), ("low", "tonexty")]:
+                _band = np.select([df_pred_line["predicted_direction"] == "ENERGY_DEFICIT",
+                                   df_pred_line["predicted_direction"] == "ENERGY_SURPLUS"],
+                                  [df_pred_line[f"deficit_{_side}"], df_pred_line[f"surplus_{_side}"]], np.nan)
+                fig_fwd.add_trace(go.Scatter(
+                    x=df_pred_line["datetime"], y=_band, mode="lines", line=dict(width=0), hoverinfo="skip",
+                    fill=_fill, fillcolor="rgba(255,107,53,0.15)", name="Tahmin edilen yönün aralığı",
+                    showlegend=_fill is not None))
+            _scenarios = [
+                "" if pd.isna(r.deficit_low) else
+                f"<br>Açık çıkarsa (%{r.proba_energy_deficit*100:.0f}): {r.deficit_low:,.0f}–{r.deficit_high:,.0f}"
+                f"<br>Fazla çıkarsa (%{r.proba_energy_surplus*100:.0f}): {r.surplus_low:,.0f}–{r.surplus_high:,.0f}"
+                for r in df_pred_line.itertuples()]
             # One continuous predicted line across the whole window — sourced
             # from the frozen next-hour snapshot where it exists (can't change
             # anymore), the live forward table otherwise (still updates run
@@ -1494,18 +1517,18 @@ elif page == "🔋 SMF Tahmin & ML":
             fig_fwd.add_trace(go.Scatter(
                 x=df_pred_line["datetime"], y=df_pred_line["predicted_value"],
                 mode="lines+markers",
-                name="Model Tahmini",
+                name="Tahmin",
                 line=dict(color="#ff6b35", width=2.5, dash="dash"),
                 marker=dict(
                     size=7,
                     symbol=["circle" if s == "snapshot" else "diamond-open"
                             for s in df_pred_line["predicted_source"]],
                 ),
-                customdata=_source_label,
+                customdata=_source_label + _scenarios,
                 hovertemplate="%{x|%d %b %H:%M}<br>Tahmin: %{y:,.0f} TL/MWh<br>%{customdata}<extra></extra>",
             ))
         dark(fig_fwd, height=380,
-             title="Saatlik SMF — Gerçekleşen ve Model Tahmini (sonraki saat sabit + canlı)",
+             title="Saatlik SMF — Gerçekleşen ve Tahmin (sonraki 2 saat sabit + canlı)",
              yaxis=dict(title="TL/MWh", gridcolor="rgba(255,255,255,0.05)"),
              hovermode="x unified")
         st.plotly_chart(fig_fwd, use_container_width=True, key="smf_ml_forward")
@@ -1526,8 +1549,32 @@ elif page == "🔋 SMF Tahmin & ML":
             fw3.metric("Min SMF",  f"{_outlook_values.min():,.2f} TL/MWh")
         st.caption(
             f"🔵 {len(df_real_line)} saat gerçekleşen SMF — tahmin değil. "
-            f"🟠 {len(df_pred_frozen)} saat sabit tahmin (sonraki saat ya da daha önce geçmiş, artık değişmez). "
-            f"🟡 {len(df_pred_live)} saat canlı tahmin (2+ saat sonrası, henüz değişebilir)."
+            f"🟠 {len(df_pred_frozen)} saat sabit tahmin (sonraki 2 saat ya da daha önce geçmiş, artık değişmez). "
+            f"🟡 {len(df_pred_live)} saat canlı tahmin (2+ saat sonrası, henüz değişebilir). "
+            "Gölgeli alan, tahmin edilen yön doğru çıkarsa SMF'nin beklenen aralığıdır: açıkta PTF'nin altına inmez, "
+            "fazlada üstüne çıkmaz ve on saatin yaklaşık sekizinde tutar. Yön yanlış çıkarsa SMF öbür aralığa düşer; "
+            "iki aralık da saatin üzerine gelince görünür. "
+            "12 saatten uzak saatlerde tahmin GİP fiyatıdır (işlem yoksa PTF) ve aralık verilmez."
+        )
+
+    if not df_pred_line.empty:
+        fig_dir = go.Figure()
+        for _label, _color in [("Açık", "#ef4444"), ("Fazla", "#22c55e"), ("Kararsız", "#94a3b8")]:
+            _d = df_pred_line[direction_label(df_pred_line) == _label]
+            _far = _d["predicted_source"] == "live"
+            fig_dir.add_trace(go.Bar(
+                x=_d["datetime"], y=direction_hit_rate(_d) * 100, name=_label,
+                marker=dict(color=_color, opacity=np.where(_far, 0.35, 1.0)),
+                customdata=np.where(_far, "Düşük güvenilirlik: 2 saatten uzak", "2 saat içindeki ya da geçmiş saat"),
+                hovertemplate="%{x|%d %b %H:%M}<br>Güven: %%{y:.0f}<br>%{customdata}<extra>" + _label + "</extra>"))
+        dark(fig_dir, height=280, title="Tahmini Sistem Yönü ve Güven (%)",
+             yaxis=dict(title="Güven (%)", range=[0, 100], gridcolor="rgba(255,255,255,0.05)"))
+        st.plotly_chart(fig_dir, use_container_width=True, key="smf_ml_direction")
+        st.caption(
+            "Güven = bu kadar emin olunan geçmiş tahminlerin gerçekte tutma oranı; %60'ın altı Kararsız sayılır. "
+            "Soluk çubuklar 2 saatten uzak saatlerdir ve düşük güvenilirliktedir: yön tahmini 2 saat önce ortalama "
+            "%69, 6–12 saat önce %63 tutuyor (dünün aynı saatindeki yön: %56). "
+            "Sıcaklık tahmini: [Open-Meteo.com](https://open-meteo.com/) (CC BY 4.0)."
         )
 
     # ── BACKTESTING ───────────────────────────────────────────────────────────
@@ -1539,7 +1586,7 @@ elif page == "🔋 SMF Tahmin & ML":
             "Airflow DAG: `smf_hourly_inference → run_smf_inference`"
         )
     else:
-        st.markdown("### 🎯 Model Backtesting — Gerçekleşen vs Tahmin (Fiyat + Yön)")
+        st.markdown("### 🎯 Backtesting — Gerçekleşen vs Tahmin (Fiyat + Yön)")
 
         df_pred = df_pred.drop_duplicates(subset=["predicted_date", "hour"])
 
@@ -1598,7 +1645,26 @@ elif page == "🔋 SMF Tahmin & ML":
                        help="<1: model, 'dünkü fiyatı tahmin et' naive yöntemini geçiyor. >1: naive daha iyi.")
             cm5.metric("Bias", f"{bias:+,.2f} TL/MWh")
             cm6.metric("Yön Doğruluğu", f"%{direction_acc*100:.1f}",
-                       help="Stage-1 sınıflandırıcının tahmin ettiği sistem yönü (Açık/Fazla/Dengede) gerçekleşenle eşleşme oranı")
+                       help="Yön modelinin tahmin ettiği sistem yönü (Açık/Fazla/Dengede) gerçekleşenle eşleşme oranı")
+
+            _with_range = merged.dropna(subset=["smf_low", "last_trade_smf"])
+            if not _with_range.empty:
+                _err_model, _err_rule = ((_with_range["smf_try"] - _with_range[c]).abs().mean()
+                                         for c in ("predicted_smf", "last_trade_smf"))
+                st.caption(
+                    f"Fiyat modeli ({len(_with_range)} saat): ortalama hata {_err_model:,.0f} TL, son GİP işleminin fiyatı "
+                    f"{_err_rule:,.0f} TL. %80 aralık gerçekte "
+                    f"%{_with_range['smf_try'].between(_with_range['smf_low'], _with_range['smf_high']).mean()*100:.0f} tuttu. "
+                    "Daha eski satırlarda bu kıyas yok.")
+            _scored = merged.dropna(subset=["deficit_low"])
+            _scored = _scored[_scored["system_direction"] != "IN_BALANCE"]
+            if not _scored.empty:
+                _deficit = _scored["system_direction"] == "ENERGY_DEFICIT"
+                _held = _scored["smf_try"].between(
+                    _scored["deficit_low"].where(_deficit, _scored["surplus_low"]) - 0.01,
+                    _scored["deficit_high"].where(_deficit, _scored["surplus_high"]) + 0.01)
+                st.caption(f"Yönü belli olan {len(_scored)} saatte, gerçekleşen yönün aralığı "
+                           f"%{_held.mean()*100:.0f} tuttu (beklenen: yaklaşık %80).")
 
             # ── Yön Sınıflandırıcı Metrikleri (Precision / Recall / F1 / AUC) ──
             # Macro-averaged (3 sınıfın eşit ağırlıklı ortalaması) — bir azınlık
@@ -1700,7 +1766,7 @@ elif page == "🔋 SMF Tahmin & ML":
                 name="Gerçekleşen", line=dict(color="#00d4ff", width=1.5),
                 connectgaps=False))
             fig4.add_trace(go.Scatter(x=sample.index, y=sample["predicted_smf"],
-                name="Model Tahmini (CatBoost+XGBoost)", line=dict(color="#ff6b35", width=1.5, dash="dash"),
+                name="Tahmin", line=dict(color="#ff6b35", width=1.5, dash="dash"),
                 connectgaps=False))
             dark(fig4, height=420, title="Son 7 Günlük Saatlik Backtesting",
                  yaxis=dict(title="TL/MWh", gridcolor="rgba(255,255,255,0.05)"),
@@ -1717,37 +1783,20 @@ elif page == "🔋 SMF Tahmin & ML":
         else:
             st.info("Tahmin ve gerçekleşen veriler eşleştirilemedi.")
 
-    # Dual SHAP importance — direction classifier + price regressor, each
-    # fetched fresh from GCS on every weekly retrain (see load_shap_importance).
-    shap_col1, shap_col2 = st.columns(2)
-    with shap_col1:
-        try:
-            shap_dir_df = load_shap_importance("models/smf_direction_importance.csv")
-            fig5 = px.bar(shap_dir_df.head(12),
-                x="feature_importance_vals", y="col_name", orientation="h",
-                color="feature_importance_vals", color_continuous_scale="Tealgrn",
-                title="🔬 Yön Sınıflandırıcı — Feature Importance",
-                labels={"feature_importance_vals": "Skor", "col_name": ""})
-            fig5.update_layout(**DARK_LAYOUT, height=400,
-                yaxis={"categoryorder": "total ascending"},
-                coloraxis_showscale=False)
-            st.plotly_chart(fig5, use_container_width=True, key="smf_ml_shap_dir")
-        except BQNotFound:
-            st.info("Yön modeli SHAP verisi henüz mevcut değil. smf_trainer.py çalıştırıldıktan sonra görünür.")
-    with shap_col2:
-        try:
-            shap_price_df = load_shap_importance("models/smf_price_importance.csv")
-            fig6 = px.bar(shap_price_df.head(12),
-                x="feature_importance_vals", y="col_name", orientation="h",
-                color="feature_importance_vals", color_continuous_scale="Blues",
-                title="🔬 Fiyat Regresörü — Feature Importance",
-                labels={"feature_importance_vals": "Skor", "col_name": ""})
-            fig6.update_layout(**DARK_LAYOUT, height=400,
-                yaxis={"categoryorder": "total ascending"},
-                coloraxis_showscale=False)
-            st.plotly_chart(fig6, use_container_width=True, key="smf_ml_shap_price")
-        except BQNotFound:
-            st.info("Fiyat modeli SHAP verisi henüz mevcut değil. smf_trainer.py çalıştırıldıktan sonra görünür.")
+    # Refreshed on every weekly retrain (see load_shap_importance).
+    try:
+        shap_dir_df = load_shap_importance("smf_direction_importance")
+        fig5 = px.bar(shap_dir_df.head(12),
+            x="feature_importance_vals", y="col_name", orientation="h",
+            color="feature_importance_vals", color_continuous_scale="Tealgrn",
+            title="🔬 Yön Sınıflandırıcı — Feature Importance",
+            labels={"feature_importance_vals": "Skor", "col_name": ""})
+        fig5.update_layout(**DARK_LAYOUT, height=400,
+            yaxis={"categoryorder": "total ascending"},
+            coloraxis_showscale=False)
+        st.plotly_chart(fig5, use_container_width=True, key="smf_ml_shap_dir")
+    except duckdb.CatalogException:
+        st.info("Yön modeli SHAP verisi henüz mevcut değil. smf_trainer.py çalıştırıldıktan sonra görünür.")
 
     # Rolling avg trend
     daily_roll = dfy.groupby("date").agg(
@@ -1770,7 +1819,7 @@ elif page == "💰 Trading Sinyalleri":
     <div class='page-header'>
         <span class='badge'>ADR-08</span>
         <h1>Trading Sinyalleri — Beklenen Değer (EV) Motoru</h1>
-        <p>DUY Madde 28 uzlaştırma formülüne göre dengesizliği SMF'de bırakmak ile şimdi GİP'te
+        <p>DUY Madde 110 dengesizlik formülüne göre dengesizliği SMF'de bırakmak ile şimdi GİP'te
         kapatmak arasındaki beklenen maliyet/değer farkı — plans/08-smf-trading-signal-architecture.md</p>
     </div>""", unsafe_allow_html=True)
 
@@ -1780,27 +1829,6 @@ elif page == "💰 Trading Sinyalleri":
         "karşılaştırmasıdır (E[MAX(PTF,SMF)] ≥ MAX(PTF, E[SMF]) — belirsizlik göz ardı edilirse "
         "açık maliyeti olduğundan düşük görünür). Nihai karar her zaman bir insana aittir."
     )
-
-    # math.erf-based Gaussian E[max]/E[min] — deliberately NOT importing scipy
-    # here (dashboard's requirements.txt has no scipy/scikit-learn, same
-    # reasoning as the KPI section above on the SMF ML page).
-    import math as _math
-
-    def _norm_cdf(x):
-        return 0.5 * (1.0 + np.vectorize(_math.erf)(x / _math.sqrt(2.0)))
-
-    def _norm_pdf(x):
-        return np.exp(-0.5 * x * x) / _math.sqrt(2.0 * _math.pi)
-
-    def _expected_max(mu, sigma, a):
-        sigma = np.maximum(sigma, 1e-6)
-        d = (mu - a) / sigma
-        return a + sigma * _norm_pdf(d) + (mu - a) * _norm_cdf(d)
-
-    def _expected_min(mu, sigma, a):
-        return mu + a - _expected_max(mu, sigma, a)
-
-    DEFICIT_MULT, SURPLUS_MULT = 1.03, 0.97
 
     # ── BACKTEST PERFORMANCE (the gate — see ADR-08) ──────────────────────────
     st.markdown("### 🎯 Backtest — Sinyal vs Alternatif Stratejiler")
@@ -1834,9 +1862,9 @@ elif page == "💰 Trading Sinyalleri":
 
         c1, c2, c3, c4, c5 = st.columns(5)
         c1.metric("Backtest Kapsamı", f"{n_hours} saat / {n_days} gün")
-        c2.metric("Açık Edge (vs GİP'e her zaman kapat)", f"+{deficit_edge_trueup:,.0f} TL/MWh",
+        c2.metric("Açık Edge (vs GİP'e her zaman kapat)", f"{deficit_edge_trueup:+,.0f} TL/MWh",
                    help="Ortalama: sinyali izlemek, her saat GİP'te kapatmaktan ne kadar ucuza mal oluyor")
-        c3.metric("Fazla Edge (vs GİP'e her zaman sat)", f"+{surplus_edge_trueup:,.0f} TL/MWh",
+        c3.metric("Fazla Edge (vs GİP'e her zaman sat)", f"{surplus_edge_trueup:+,.0f} TL/MWh",
                    help="Ortalama: sinyali izlemek, her saat GİP'te satmaktan ne kadar fazla değer üretiyor")
         c4.metric("Açık — Mükemmel Öngörüye Uzaklık", f"{gap_to_perfect_deficit:,.0f} TL/MWh",
                    help="Sinyali izlediğimizde, saat başına ortalama ne kadar daha pahalıya mal oluyor — "
@@ -1848,7 +1876,7 @@ elif page == "💰 Trading Sinyalleri":
         st.caption(
             f"🟢 Win Rate (Açık): sinyal, GİP'e her zaman kapatmayı **{win_rate_deficit:.0f}%** günde geçti. "
             f"🟢 Win Rate (Fazla): **{win_rate_surplus:.0f}%** günde geçti. "
-            f"⚠️ GİP referansı gerçekleşen saatlik VWAP'tır — gerçek işlem maliyeti (spread/kayma) dahil değildir."
+            f"⚠️ GİP referansı, kontratın son işlem saatindeki VWAP'tır (tahminden sonra ulaşılabilen fiyat) — gerçek işlem maliyeti (spread/kayma) dahil değildir."
         )
 
         bt_col1, bt_col2 = st.columns(2)
@@ -1875,7 +1903,7 @@ elif page == "💰 Trading Sinyalleri":
         # günlük grafik son 7 güne kırpılıyor (istek: 21 Ağustos'tayken
         # 14-21 Ağustos aralığını göstermesi, tüm geçmişi değil).
         _today_ts = pd.Timestamp(query(
-            "SELECT CURRENT_DATE('Asia/Istanbul') AS today")["today"].iloc[0])
+            "SELECT CAST(timezone('Europe/Istanbul', CURRENT_TIMESTAMP) AS DATE) AS today")["today"].iloc[0])
         by_day_recent = by_day[
             pd.to_datetime(by_day["date"]) >= _today_ts - pd.Timedelta(days=7)
         ]
@@ -1896,12 +1924,12 @@ elif page == "💰 Trading Sinyalleri":
     # ── LIVE SIGNAL ────────────────────────────────────────────────────────────
     st.markdown("### 🔮 Canlı Sinyal — Önümüzdeki Saatler")
     st.caption(
-        "⚠️ GİP referansı canlı bir teklif değildir — son 7 günün aynı saatinin ortalama GİP fiyatıdır "
+        "⚠️ GİP referansı canlı bir teklif değildir — son 7 günün aynı saatinin son işlem saatindeki ortalama GİP fiyatıdır "
         "(tipik seviye göstergesi). Gerçek anlık teklif akışı bu platforma henüz bağlı değil (bkz. ADR-08)."
     )
 
     df_fwd = query(f"""
-        SELECT f.predicted_date AS date, f.hour, f.predicted_smf, f.predicted_direction,
+        SELECT f.predicted_date AS date, f.hour, COALESCE(f.gip_rule_smf, f.predicted_smf) AS predicted_smf, f.predicted_direction,
                f.proba_energy_deficit, f.proba_energy_surplus, f.proba_in_balance,
                p.ptf_try
         FROM {tbl('gold_smf_forward_predictions')} f
@@ -1910,9 +1938,9 @@ elif page == "💰 Trading Sinyalleri":
         LIMIT 24
     """)
     df_gip_typical = query(f"""
-        SELECT hour, AVG(gip_vwap_try) AS gip_typical_try
+        SELECT hour, AVG(gip_last_hour_vwap_try) AS gip_typical_try
         FROM {tbl('mart_gip_hourly_reference')}
-        WHERE date >= DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY)
+        WHERE date >= CURRENT_DATE - INTERVAL 7 DAY
         GROUP BY hour
     """)
     df_sigma = query(f"""
@@ -1933,131 +1961,29 @@ elif page == "💰 Trading Sinyalleri":
         sigma_map = dict(zip(df_sigma["predicted_direction"], df_sigma["sigma"]))
         df_live["sigma"] = df_live["predicted_direction"].map(sigma_map).fillna(overall_sigma)
 
-        mu = df_live["predicted_smf"].to_numpy(dtype=float)
-        sigma = df_live["sigma"].to_numpy(dtype=float)
-        ptf = df_live["ptf_try"].to_numpy(dtype=float)
-        e_max = _expected_max(mu, sigma, ptf)
-        e_min = _expected_min(mu, sigma, ptf)
-
-        df_live["ev_deficit_settle"] = e_max * DEFICIT_MULT
+        df_live["ev_deficit_settle"], df_live["ev_surplus_settle"] = expected_settlement(
+            df_live["ptf_try"], df_live["predicted_smf"], df_live["sigma"])
         df_live["signal_deficit"] = np.where(
             df_live["gip_typical_try"] < df_live["ev_deficit_settle"], "GİP'te Kapat", "SMF'de Bırak")
-        df_live["ev_surplus_settle"] = e_min * SURPLUS_MULT
         df_live["signal_surplus"] = np.where(
             df_live["gip_typical_try"] > df_live["ev_surplus_settle"], "GİP'te Sat", "SMF'de Bırak")
-        df_live["confidence"] = df_live[
-            ["proba_energy_deficit", "proba_energy_surplus", "proba_in_balance"]
-        ].max(axis=1)
+        df_live["confidence"] = direction_hit_rate(df_live)
 
-        _direction_labels_tr_live = {
-            "ENERGY_DEFICIT": "Açık", "ENERGY_SURPLUS": "Fazla", "IN_BALANCE": "Dengede"}
         df_disp = df_live.copy()
         df_disp["Saat"] = pd.to_datetime(df_disp["date"]).dt.strftime("%d %b") + " " + df_disp["hour"].astype(str) + ":00"
-        df_disp["Yön"] = df_disp["predicted_direction"].map(_direction_labels_tr_live)
+        df_disp["Yön"] = direction_label(df_disp)
         df_disp["Güven"] = (df_disp["confidence"] * 100).round(0).astype(int).astype(str) + "%"
         df_disp["PTF"] = df_disp["ptf_try"].round(0)
-        df_disp["Tahmini SMF"] = df_disp["predicted_smf"].round(0)
+        df_disp["SMF (GİP kuralı)"] = df_disp["predicted_smf"].round(0)
         df_disp["GİP (tipik)"] = df_disp["gip_typical_try"].round(0)
         df_disp["Sinyal (Açıksan)"] = df_disp["signal_deficit"]
         df_disp["Sinyal (Fazlaysan)"] = df_disp["signal_surplus"]
 
         st.dataframe(
-            df_disp[["Saat", "Yön", "Güven", "PTF", "Tahmini SMF", "GİP (tipik)",
+            df_disp[["Saat", "Yön", "Güven", "PTF", "SMF (GİP kuralı)", "GİP (tipik)",
                      "Sinyal (Açıksan)", "Sinyal (Fazlaysan)"]],
             use_container_width=True, hide_index=True,
         )
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-# PAGE 8 — LİSANSSIZ ÜRETİM (YEKDEM)
-# ══════════════════════════════════════════════════════════════════════════════
-elif page == "🌿 Lisanssız Üretim (YEKDEM)":
-    st.markdown("""
-    <div class='page-header'>
-        <span class='badge'>YEKDEM</span>
-        <h1>Lisanssız Üretim & YEKDEM Piyasa Etkisi</h1>
-        <p>Çatı GES ve küçük ölçekli yenilenebilir — piyasa değeri ve üretim trendi</p>
-    </div>""", unsafe_allow_html=True)
-
-    df = query(f"""
-        SELECT date, total_unlicensed_mwh, ptf_try, estimated_market_value_try,
-               EXTRACT(YEAR FROM date) AS year, EXTRACT(MONTH FROM date) AS month
-        FROM {tbl('mart_unlicensed_impact')}
-        WHERE EXTRACT(YEAR FROM date) = {sel_year}{_month_filter}
-        ORDER BY date
-    """)
-    if df.empty:
-        st.warning(
-            "**Lisanssız üretim verisi bulunamadı.**  \n\n"
-            "Bu sayfanın veri kaynağı (`stg_unlicensed_generation`) EPIAŞ tarafından "
-            "**~35 gün gecikmeyle** yayımlanmaktadır.  \n"
-            "Günlük pipeline 35 gün önceki tarihi çeker — dolayısıyla backfill "
-            "tamamlanmadan bu sayfada veri görünmez.  \n\n"
-            "**Çözüm:**  \n"
-            "1. Airflow backfill DAG'ını tetikleyin: `epias_historical_backfill`  \n"
-            "2. Backfill tamamlandıktan sonra: `dbt run --select mart_unlicensed_impact`"
-        )
-        st.stop()
-
-    st.sidebar.download_button("📥 CSV İndir", df.to_csv(index=False).encode(),
-                               "epias_yekdem.csv", "text/csv")
-
-    dfy = df
-
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Ort Lisanssız Üretim", f"{dfy['total_unlicensed_mwh'].mean():,.0f} MWh")
-    c2.metric("Toplam Üretim", f"{dfy['total_unlicensed_mwh'].sum()/1e6:.2f} TWh")
-    c3.metric("Tahmini Piyasa Değ.", f"₺{dfy['estimated_market_value_try'].sum()/1e9:.2f} Mrd")
-    corr_ptf = dfy["total_unlicensed_mwh"].corr(dfy["ptf_try"])
-    c4.metric("Üretim~PTF Korel.", f"{corr_ptf:.3f}")
-
-    st.markdown("---")
-
-    col_l, col_r = st.columns(2)
-
-    with col_l:
-        fig = make_subplots(specs=[[{"secondary_y": True}]])
-        fig.add_trace(go.Bar(x=dfy["date"], y=dfy["total_unlicensed_mwh"],
-            name="Lisanssız Üretim (MWh)", marker_color="rgba(16,185,129,0.6)"))
-        fig.add_trace(go.Scatter(x=dfy["date"], y=dfy["ptf_try"],
-            name="PTF (TL/MWh)", mode="lines",
-            line=dict(color="#ff6b35", width=1.5)), secondary_y=True)
-        fig.update_layout(**DARK_LAYOUT, height=400,
-            title="Günlük Lisanssız Üretim vs PTF",
-            xaxis=dict(gridcolor="rgba(255,255,255,0.05)"),
-            yaxis=dict(title="MWh", gridcolor="rgba(255,255,255,0.05)"),
-            yaxis2=dict(title="PTF (TL/MWh)", gridcolor="rgba(0,0,0,0)"))
-        st.plotly_chart(fig, use_container_width=True, key="yek_trend")
-
-    with col_r:
-        fig2 = px.scatter(dfy.dropna(subset=["total_unlicensed_mwh","ptf_try"]),
-            x="total_unlicensed_mwh", y="ptf_try",
-            opacity=0.6, trendline="lowess",
-            color_discrete_sequence=["#10b981"],
-            title="Lisanssız Üretim → PTF Baskısı",
-            labels={"total_unlicensed_mwh": "Lisanssız Üretim (MWh)",
-                    "ptf_try": "PTF (TL/MWh)"})
-        dark(fig2)
-        st.plotly_chart(fig2, use_container_width=True, key="yek_scatter")
-
-    # Monthly trend
-    monthly = dfy.groupby("month").agg(
-        mwh=("total_unlicensed_mwh","sum"),
-        value=("estimated_market_value_try","sum")).reset_index()
-    monthly["ay"] = monthly["month"].map(MONTHS_TR)
-
-    fig3 = make_subplots(specs=[[{"secondary_y": True}]])
-    fig3.add_trace(go.Bar(x=monthly["ay"], y=monthly["mwh"]/1e3,
-        name="Üretim (GWh)", marker_color="rgba(16,185,129,0.7)"))
-    fig3.add_trace(go.Scatter(x=monthly["ay"], y=monthly["value"]/1e6,
-        name="Piyasa Değeri (Milyon TL)", mode="lines+markers",
-        line=dict(color="#f59e0b", width=2.5)), secondary_y=True)
-    fig3.update_layout(**DARK_LAYOUT, height=360,
-        title=f"{sel_year} — Aylık Lisanssız Üretim & Tahmini Piyasa Değeri",
-        xaxis=dict(gridcolor="rgba(255,255,255,0.05)"),
-        yaxis=dict(title="GWh", gridcolor="rgba(255,255,255,0.05)"),
-        yaxis2=dict(title="Milyon TL", gridcolor="rgba(0,0,0,0)"))
-    st.plotly_chart(fig3, use_container_width=True, key="yek_monthly")
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -2103,7 +2029,7 @@ elif page == "⚡ GİP & Hava Durumu":
     _gip_has_volume = "total_volume_mwh" in df_gip.columns
     if not _gip_has_volume:
         st.info(
-            "ℹ️  `total_volume_mwh` sütunu BigQuery tablosunda mevcut değil — tablo eski "
+            "ℹ️  `total_volume_mwh` sütunu tabloda mevcut değil — tablo eski "
             "bir şemadan derlenmiş olabilir.  Hacim metrikleri devre dışı.  \n"
             "Çözüm: `cd epias_dbt && dbt run --select mart_gip_company_activity`"
         )
@@ -2842,171 +2768,6 @@ elif page == "⚡ RES Öngörü Hatası":
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# PAGE 14 — HİDROLİK & BARAJ
-# ══════════════════════════════════════════════════════════════════════════════
-elif page == "💧 Hidrolik & Baraj":
-    st.markdown("""
-    <div class='page-header'>
-        <span class='badge'>HİDRO</span>
-        <h1>Hidrolik Rezervuar & Baraj Analizi</h1>
-        <p>Aktif hacim trendleri, stres endeksi ve haftalık değişim — baraj boşalması PTF baskısı sinyali</p>
-    </div>""", unsafe_allow_html=True)
-
-    df_hr = query(f"""
-        SELECT date, dam_id, basin_name, dam_name,
-               active_volume, rolling_90d_min, rolling_90d_max, rolling_90d_avg,
-               rolling_7d_avg, wow_volume_change, wow_volume_change_pct,
-               hydro_stress_index, basin_avg_stress_index,
-               basin_total_active_volume_mwh
-        FROM {tbl('mart_hydro_risk')}
-        WHERE EXTRACT(YEAR FROM date) = {sel_year}{_month_filter}
-        ORDER BY date, dam_id
-    """)
-
-    if df_hr.empty:
-        st.warning(
-            "Baraj verisi bulunamadı. `mart_hydro_risk` tablosu henüz oluşturulmamış.  \n"
-            "Çözüm: `cd epias_dbt && dbt run --select mart_hydro_risk --profiles-dir . --target prod`"
-        )
-        st.stop()
-
-    # ── KPI'lar (basin düzeyinde en son gün) ─────────────────────────────────
-    latest = df_hr[df_hr["date"] == df_hr["date"].max()]
-    avg_stress = latest["hydro_stress_index"].mean()   # NaN until 90-day window fills
-    # fillna(-1) previously made every dam with an unfilled (NaN) stress index
-    # satisfy "< HYDRO_STRESS_CRISIS" and get counted as critical — a false
-    # crisis signal driven by missing data. NaN comparisons are False by
-    # default in pandas, so dropping fillna makes n_critical consistent with
-    # n_warning below, which already excludes NaN rows correctly.
-    n_critical = int((latest["hydro_stress_index"] < HYDRO_STRESS_CRISIS).sum())
-    n_warning  = int(((latest["hydro_stress_index"] >= HYDRO_STRESS_CRISIS) & (latest["hydro_stress_index"] < HYDRO_STRESS_WARN)).sum())
-    total_vol  = latest["active_volume"].sum()
-
-    # Show info banner when stress index isn't usable yet (< 90 days of dam history)
-    n_dates = df_hr["date"].nunique()
-    if pd.isna(avg_stress) or n_dates < 7:
-        st.info(
-            f"ℹ️  Stres endeksi 90 günlük kayan pencere gerektirir — şu an **{n_dates} günlük** baraj "
-            "verisi mevcut.  Aktif hacim grafikleri görünür; stres endeksi daha fazla geçmiş "
-            "verisi geldikçe otomatik olarak dolacak.  \n"
-            "Tam geçmiş için Airflow'dan `epias_historical_backfill` DAG'ını tetikleyin."
-        )
-
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Ort. Stres Endeksi",
-              f"{avg_stress:.2f}" if pd.notna(avg_stress) else "—",
-              help="0=boş, 1=90g max; <0.25 kriz")
-    c2.metric(f"🔴 Kritik Baraj (<{HYDRO_STRESS_CRISIS})", f"{n_critical:,}")
-    c3.metric(f"🟡 Dikkat Barajı ({HYDRO_STRESS_CRISIS}–{HYDRO_STRESS_WARN})", f"{n_warning:,}")
-    c4.metric("Toplam Aktif Hacim", f"{total_vol/1e6:.2f} TWh")
-
-    st.markdown("---")
-
-    # Havza filtreleme
-    basins = ["Tümü"] + sorted(df_hr["basin_name"].dropna().unique().tolist())
-    sel_basin = st.selectbox("🌊 Havza", basins, key="hydro_basin")
-    dfb = df_hr.copy()
-    if sel_basin != "Tümü":
-        dfb = dfb[dfb["basin_name"] == sel_basin]
-
-    col_l, col_r = st.columns(2)
-
-    with col_l:
-        # Günlük toplam aktif hacim trendi
-        daily_vol = dfb.groupby("date")["active_volume"].sum().reset_index()
-        fig_vol = go.Figure(go.Scatter(
-            x=daily_vol["date"], y=daily_vol["active_volume"] / 1e6,
-            mode="lines", line=dict(color="#00d4ff", width=2),
-            fill="tozeroy", fillcolor="rgba(0,212,255,0.07)"))
-        dark(fig_vol, height=360,
-             title="Günlük Toplam Aktif Rezervuar Hacmi",
-             yaxis=dict(title="TWh", gridcolor="rgba(255,255,255,0.05)"))
-        st.plotly_chart(fig_vol, use_container_width=True, key="hyd_vol_trend")
-
-    with col_r:
-        # Stres endeksi dağılımı (en son gün)
-        latest_b = dfb[dfb["date"] == dfb["date"].max()].copy()
-        _stress_labels = ["Kriz (<0.25)", "Dikkat (0.25–0.50)", "Normal (0.50–1.0)", "Fazla (>1.0)"]
-        latest_b["stres_kategori"] = pd.cut(
-            latest_b["hydro_stress_index"],
-            bins=[-0.01, HYDRO_STRESS_CRISIS, HYDRO_STRESS_WARN, 1.01, 99],
-            labels=_stress_labels,
-        )
-        stress_cnt = latest_b["stres_kategori"].value_counts().reset_index()
-        stress_cnt.columns = ["Kategori", "Baraj"]
-        # color_discrete_map keys by category name — value_counts() sorts by
-        # frequency, so positional marker_colors previously attached the wrong
-        # color whenever the largest bucket wasn't literally "Kriz" first.
-        _stress_color_map = dict(zip(_stress_labels, ["#ef4444", "#f59e0b", "#10b981", "#00d4ff"]))
-        fig_stress = px.pie(stress_cnt, names="Kategori", values="Baraj", hole=0.55,
-            color="Kategori", color_discrete_map=_stress_color_map)
-        dark(fig_stress, height=360,
-             title=f"Baraj Stres Dağılımı — {dfb['date'].max().strftime('%d.%m.%Y') if hasattr(dfb['date'].max(), 'strftime') else dfb['date'].max()}")
-        st.plotly_chart(fig_stress, use_container_width=True, key="hyd_stress_pie")
-
-    # Stres endeksi trend + haftalık değişim
-    st.markdown("### 📈 Stres Endeksi Trendi & Haftalık Değişim")
-    col_s1, col_s2 = st.columns(2)
-
-    with col_s1:
-        daily_stress = dfb.groupby("date")["basin_avg_stress_index"].mean().reset_index()
-        fig_si = go.Figure(go.Scatter(
-            x=daily_stress["date"], y=daily_stress["basin_avg_stress_index"],
-            mode="lines", line=dict(color="#f59e0b", width=2)))
-        fig_si.add_hrect(y0=0, y1=HYDRO_STRESS_CRISIS, fillcolor="rgba(239,68,68,0.12)",
-                         line_width=0, annotation_text="Kriz", annotation_position="left")
-        fig_si.add_hrect(y0=HYDRO_STRESS_CRISIS, y1=HYDRO_STRESS_WARN, fillcolor="rgba(245,158,11,0.08)",
-                         line_width=0, annotation_text="Dikkat", annotation_position="left")
-        dark(fig_si, height=360, title="Günlük Ort. Havza Stres Endeksi",
-             yaxis=dict(title="Stres Endeksi [0–1]", gridcolor="rgba(255,255,255,0.05)",
-                        range=[-0.05, 1.15]))
-        st.plotly_chart(fig_si, use_container_width=True, key="hyd_stress_trend")
-
-    with col_s2:
-        # Haftalık değişim dağılımı (son tarih)
-        wow_df = dfb[dfb["date"] == dfb["date"].max()].dropna(subset=["wow_volume_change_pct"])
-        if not wow_df.empty:
-            wow_df = wow_df.sort_values("wow_volume_change_pct")
-            colors = np.where(wow_df["wow_volume_change_pct"] < 0, "#ef4444", "#10b981")
-            fig_wow = go.Figure(go.Bar(
-                x=wow_df["dam_name"], y=wow_df["wow_volume_change_pct"] * 100,
-                marker_color=colors, name="HaH Değişim %"))
-            dark(fig_wow, height=360,
-                 title="Haftalık Hacim Değişimi (%) — Son Gün",
-                 xaxis=dict(tickangle=45, gridcolor="rgba(255,255,255,0.05)"),
-                 yaxis=dict(title="%", gridcolor="rgba(255,255,255,0.05)"))
-            st.plotly_chart(fig_wow, use_container_width=True, key="hyd_wow_bar")
-        else:
-            st.info("Haftalık değişim verisi için yeterli tarihsel veri yok.")
-
-    # Baraj bazlı tablo
-    st.markdown("### 🗄️ Baraj Detay Tablosu (En Son Gün)")
-    tbl_cols = ["dam_name", "basin_name", "active_volume", "hydro_stress_index",
-                "wow_volume_change", "wow_volume_change_pct"]
-    show_cols = [c for c in tbl_cols if c in latest_b.columns]
-    tbl_display = latest_b[show_cols].copy()
-    if "hydro_stress_index" in tbl_display.columns:
-        def _stress_color(v):
-            if pd.isna(v): return ""
-            if v < HYDRO_STRESS_CRISIS: return "background-color: rgba(239,68,68,0.3)"
-            if v < HYDRO_STRESS_WARN:   return "background-color: rgba(245,158,11,0.2)"
-            return ""
-        tbl_display = tbl_display.sort_values("hydro_stress_index")
-        st.dataframe(
-            # Styler.applymap was removed in newer pandas (deprecated since
-            # 2.1.0) — .map is the direct replacement, same elementwise
-            # per-cell semantics.
-            tbl_display.style.map(_stress_color, subset=["hydro_stress_index"]).format(
-                {"active_volume": "{:,.0f}", "hydro_stress_index": "{:.3f}",
-                 "wow_volume_change": "{:+,.0f}", "wow_volume_change_pct": "{:+.1%}"},
-                na_rep="—"
-            ),
-            use_container_width=True,
-            height=400,
-        )
-
-
-# ══════════════════════════════════════════════════════════════════════════════
 # PAGE 15 — VARDİYA OPTİMİZASYONU
 # ══════════════════════════════════════════════════════════════════════════════
 elif page == "⏰ Vardiya Optimizasyonu":
@@ -3115,7 +2876,7 @@ elif page == "⏰ Vardiya Optimizasyonu":
     df_pred_so = query(f"""
         SELECT date AS predicted_date, hour, ptf_try AS predicted_ptf
         FROM {tbl('mart_ptf_realized')}
-        WHERE date >= DATE_SUB(CURRENT_DATE('Asia/Istanbul'), INTERVAL 3 DAY)
+        WHERE date >= CAST(timezone('Europe/Istanbul', CURRENT_TIMESTAMP) AS DATE) - INTERVAL 3 DAY
         ORDER BY date, hour
     """)
     if not df_pred_so.empty:

@@ -26,3 +26,17 @@ def test_get_usdtry_forward_fills_weekend():
     client.get_usdtry_range = lambda s, e: parse_items(ITEMS[:3])
     (row,) = client.get_usdtry("2026-09-06")
     assert row["date"] == "2026-09-06" and row["usdtry"] == 48.2238 and row["is_ffilled"]
+
+
+def test_long_range_is_split_below_evds_1000_day_cap():
+    urls = []
+
+    class Resp:
+        raise_for_status = staticmethod(lambda: None)
+        json = staticmethod(lambda: {"items": []})
+
+    client = FXClient(api_key="dummy")
+    client.session.get = lambda url, timeout: urls.append(url) or Resp
+    client.get_usdtry_range("2023-01-01", "2026-12-26")
+    ranges = [u.split("startDate=")[1].split("&type")[0] for u in urls]
+    assert ranges == ["01-01-2023&endDate=31-03-2024", "01-04-2024&endDate=26-12-2026"]

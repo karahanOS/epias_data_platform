@@ -2,8 +2,9 @@ version: 2
 
 sources:
   - name: silver
-    database: "{{ env_var('GCP_PROJECT_ID', 'epias-data-platform') }}"
-    schema: silver
+    meta:
+      # Hive-partitioned Parquet written by src/silver.py; {name} = table name below
+      external_location: "read_parquet('{{ env_var('LAKE_ROOT', '/opt/airflow/lake') }}/silver/{name}/year=*/month=*/day=*/*.parquet', hive_partitioning=true, union_by_name=true)"
 
     # dbt source freshness: `dbt source freshness` ile çalıştır
     # warn_after  → son veriden bu kadar saat geçince uyarı
@@ -48,10 +49,6 @@ sources:
       # --- Üretim ve Arz ---
       - name: generation
         description: "Kaynak bazlı saatlik gerçekleşen üretim (MWh)"
-        freshness: {warn_after: {count: 26, period: hour}, error_after: {count: 50, period: hour}}
-
-      - name: unlicensed
-        description: "YEKDEM lisanssız üretim saatlik verileri"
         freshness: {warn_after: {count: 26, period: hour}, error_after: {count: 50, period: hour}}
 
       - name: res_forecast
@@ -111,10 +108,6 @@ sources:
       - name: uevcb_list
         description: "Uzlaştırma birimi listesi"
 
-      - name: dams
-        description: "Baraj doluluk ve rezerv verileri (günlük)"
-        freshness: {warn_after: {count: 30, period: hour}, error_after: {count: 72, period: hour}}
-
       - name: outages
         description: "Santral arıza ve bakım bildirimleri"
         # Freshness yok: silver.outages.day INTEGER (epoch-ms) — timestamp değil,
@@ -124,6 +117,15 @@ sources:
         description: "Açık Meteo saatlik hava durumu (4 şehir: İstanbul, İzmir, Konya, Ankara)"
         freshness: {warn_after: {count: 30, period: hour}, error_after: {count: 72, period: hour}}
 
+      - name: temperature_forecast
+        description: "Open-Meteo: 24 saat önceden tahmin edilen sıcaklık (weather_client.CITIES şehirleri). Her çekim 7 gün ileriyi kapsar"
+
       - name: fx_rates
         description: "TCMB EVDS günlük USD/TRY + EUR/TRY alış kuru (TP.DK.USD.A.YTL, TP.DK.EUR.A.YTL) — kurun uygulandığı güne tarihli"
         freshness: {warn_after: {count: 30, period: hour}, error_after: {count: 96, period: hour}}
+
+  # Tables written by the Python ML jobs (src/smf_inference.py) into the same DuckDB file
+  - name: gold
+    schema: main
+    tables:
+      - name: gold_smf_forward_predictions

@@ -66,7 +66,13 @@ class FXClient:
         return [{**last, "date": date, "is_ffilled": last["date"] != date}]
 
     def get_usdtry_range(self, start: str, end: str) -> list[dict]:
-        """Tarih araligindaki tum is-gunu kurlari (USD + EUR), tek istekte."""
+        """Tarih araligindaki tum is-gunu kurlari (USD + EUR)."""
+        # EVDS sessizce yalnizca son 1000 gunu doner, bu yuzden uzun aralik parcalanir.
+        cut = datetime.strptime(end, "%Y-%m-%d") - timedelta(days=999)
+        if datetime.strptime(start, "%Y-%m-%d") < cut:
+            before = (cut - timedelta(days=1)).strftime("%Y-%m-%d")
+            return self.get_usdtry_range(start, before) + self.get_usdtry_range(cut.strftime("%Y-%m-%d"), end)
+
         fmt = lambda d: datetime.strptime(d, "%Y-%m-%d").strftime("%d-%m-%Y")
         url = (f"{_EVDS_BASE}/series={'-'.join(_SERIES.values())}"
                f"&startDate={fmt(start)}&endDate={fmt(end)}&type=json")

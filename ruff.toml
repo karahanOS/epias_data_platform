@@ -1,6 +1,6 @@
 # Lint config used by CI (.github/workflows/ci.yml).
-# Airflow image is apache/airflow:2.8.0 -> Python 3.8.
-target-version = "py38"
+# Airflow image is apache/airflow:2.8.0-python3.11.
+target-version = "py311"
 extend-exclude = ["venv", "venv_prod_match", "graphify-out", "epias_dbt", "catboost_info"]
 
 [lint]

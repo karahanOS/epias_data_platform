@@ -39,38 +39,35 @@ import logging
 import sys
 from datetime import datetime, timedelta
 
-import pandas as pd
 from airflow import DAG
 from airflow.operators.python import PythonOperator
 
-from epias_sources import EPIAS_SOURCES, make_silver_batch_task
+from epias_sources import EPIAS_SOURCES, make_silver_task
 
 sys.path.insert(0, "/opt/airflow/src")
 try:
     from epias_client import EPIASClient
+    from config import write_bronze
 except ImportError as exc:
     logging.error(f"Modül yükleme hatası: {exc}")
 
 logger = logging.getLogger(__name__)
 
-BUCKET_NAME = "epias-data-lake"
 SOURCE_KEY  = "dam_clearing_by_org"
-METHOD_NAME, GCS_SUBPATH, ALLOW_EMPTY, _, _ = EPIAS_SOURCES[SOURCE_KEY]
+METHOD_NAME, BRONZE_PATH, ALLOW_EMPTY, _, _ = EPIAS_SOURCES[SOURCE_KEY]
 
 
 def fetch_and_save_callable(**context) -> None:
     """
-    epias_dag.py'deki get_epias_data_callable + save_to_gcs_callable'ın tek
+    epias_dag.py'deki get_epias_data_callable + save_bronze_callable'ın tek
     task'a birleştirilmiş hali — bu kaynak kendi DAG'ında yalnız, xcom üzerinden
-    iki task arasında taşımaya gerek yok. GCS yazım deseni (int64->float64,
-    datetimetz->str, gs://{BUCKET}/{path}/{target}.parquet) ana DAG'daki
-    save_to_gcs_callable ile birebir aynı — Silver'daki BaseEpiasSparkJob.read_bronze()
-    her kaynak için aynı path yapısını beklediği için.
+    iki task arasında taşımaya gerek yok. Bronze yazımı aynı config.write_bronze
+    ({path}/{target}.parquet) — silver.py her kaynak için aynı path yapısını bekliyor.
     """
     # `ds` (data-interval başlangıcı) günlük cron'da çalıştığı takvim gününden
     # her zaman 1 gün geridir — `target` bunu düzeltip DAG'ın gerçekten
     # çalıştığı günü hedefler (bkz. modül docstring'indeki 2026-08-19 notu).
-    # silver_batch task'ının ds_args'ı ({{ macros.ds_add(ds, 1) }}) burayla
+    # silver task'ının ds argümanı ({{ macros.ds_add(ds, 1) }}) burayla
     # AYNI değeri üretmeli — ikisi tutarsız olursa Silver, bronze'un yazmadığı
     # bir tarihte dosya arar.
     ds = context["ds"]
@@ -88,20 +85,8 @@ def fetch_and_save_callable(**context) -> None:
             return
         raise ValueError(f"🚨 {SOURCE_KEY}: {target} için veri gelmedi.")
 
-    df = pd.DataFrame(data)
-
-    # Aynı gerekçe save_to_gcs_callable ile birebir: bir sütunun o günkü tüm
-    # değerleri (örn. çoğu organizasyon için matchedBids=0) yuvarlak sayı ise
-    # pandas int64 çıkarır; Spark/BigQuery external table DOUBLE bekliyor.
-    int_cols = df.select_dtypes(include=["int32", "int64"]).columns.tolist()
-    if int_cols:
-        df[int_cols] = df[int_cols].astype("float64")
-    for col in df.select_dtypes(include=["datetimetz"]).columns:
-        df[col] = df[col].astype(str)
-
-    gcs_path = f"gs://{BUCKET_NAME}/{GCS_SUBPATH}/{target}.parquet"
-    df.to_parquet(gcs_path, index=False)
-    logger.info(f"✅ {SOURCE_KEY}: {len(df)} satır -> {gcs_path}")
+    path = write_bronze(data, f"{BRONZE_PATH}/{target}.parquet")  # ints -> float64 inside
+    logger.info(f"✅ {SOURCE_KEY}: {len(data)} satır -> {path}")
 
 
 default_args = {
@@ -125,15 +110,11 @@ with DAG(
         python_callable=fetch_and_save_callable,
     )
 
-    # Tek kaynaklu Dataproc Serverless batch — ADR-0003'teki pool ile aynı
-    # dataproc_batches slot'larını paylaşır (bkz. make_silver_batch_task),
-    # hourly pipeline'la aynı anda tetiklenirse Airflow pool semantiği ile
-    # sıraya girer, çakışma riski yok.
+    # `lake` pool'unu (1 slot) hourly/daily pipeline'larla paylaşır — aynı anda
+    # tetiklenirse Airflow pool semantiği ile sıraya girer, çakışma riski yok.
     # ds_add(ds, 1): fetch_and_save_callable'daki `target` ile AYNI tarihi
     # üretmeli — bronze'un yazdığı {target}.parquet'i Silver'ın {{ ds }} ile
     # değil bu düzeltilmiş tarihle araması gerekiyor, yoksa dosya bulunamaz.
-    silver_batch = make_silver_batch_task(
-        "silver_dam_clearing_by_org", [SOURCE_KEY], ["{{ macros.ds_add(ds, 1) }}"]
-    )
+    silver_batch = make_silver_task("silver_dam_clearing_by_org", [SOURCE_KEY], "{{ macros.ds_add(ds, 1) }}")
 
     fetch_bronze >> silver_batch

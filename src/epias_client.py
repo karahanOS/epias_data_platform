@@ -213,7 +213,7 @@ class EPIASClient:
         clock-skew/gecikme kaynaklı reddi önlemek için.
         """
         now_tr = datetime.utcnow() + timedelta(hours=3)
-        if end_date == now_tr.strftime("%Y-%m-%d"):
+        if end_date >= now_tr.strftime("%Y-%m-%d"):
             safe_now = now_tr - timedelta(hours=1)
             return safe_now.strftime("%Y-%m-%dT%H:00:00+03:00")
         return EPIASClient._to_iso(end_date, end_of_day=True)
@@ -421,7 +421,9 @@ class EPIASClient:
             "/v1/markets/idm/data/transaction-history",
             {
                 "startDate": self._to_iso(start_date, end_of_day=False),
-                "endDate":   self._safe_end_iso(end_date),
+                # EPİAŞ caches answers per request body; the current minute and second make
+                # each body new. Same hour as _safe_end_iso, so still in the past.
+                "endDate":   f"{self._safe_end_iso(end_date)[:14]}{datetime.now():%M:%S}+03:00",
             },
         ).get("items", [])
 
@@ -710,21 +712,6 @@ class EPIASClient:
 
     # ── YENİLENEBİLİR / YEKDEM ───────────────────────────────────────────────
 
-    def get_unlicensed_generation(self, start_date: str, end_date: str) -> list:
-        """YEKDEM lisanssız üretim miktarı (aylık uzlaştırma, ~35g gecikme).
-        POST /v1/renewables/data/unlicensed-generation-amount"""
-        return self._post(
-            "/v1/renewables/data/unlicensed-generation-amount",
-            self._date_body(start_date, end_date),
-        ).get("items", [])
-
-    def get_unlicensed_generation_cost(self, start_date: str, end_date: str) -> list:
-        """Lisanssız üretim maliyeti (aylık). POST /v1/renewables/data/unlicensed-generation-cost"""
-        return self._post(
-            "/v1/renewables/data/unlicensed-generation-cost",
-            self._date_body(start_date, end_date),
-        ).get("items", [])
-
     def get_licensed_realtime_generation(self, start_date: str, end_date: str) -> list:
         """Lisanslı YEKDEM üretimi. POST /v1/renewables/data/licensed-realtime-generation"""
         return self._post(
@@ -883,17 +870,6 @@ class EPIASClient:
         return self._post(
             "/v1/markets/data/market-message-system",
             body_data
-        ).get("items", [])
-
-    def get_dams(self, start_date: str, end_date: str) -> list:
-        """
-        Günlük Baraj Aktif Hacim Verileri.
-        Swagger Referansı: /v1/dams/data/active-volume
-        """
-        self.logger.info(f"Baraj (Dams) hacim verisi çekiliyor: {start_date} -> {end_date}")
-        return self._post(
-            "/v1/dams/data/active-volume",
-            self._date_body(start_date, end_date),
         ).get("items", [])
 
 
