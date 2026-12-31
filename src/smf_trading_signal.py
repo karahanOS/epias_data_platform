@@ -116,7 +116,7 @@ def build_signal(df: pd.DataFrame, sigma_by_direction: pd.Series) -> pd.DataFram
     df["sigma"] = df["predicted_direction"].map(sigma_by_direction).fillna(overall_sigma)
 
     df["ev_deficit_settle"], df["ev_surplus_settle"] = expected_settlement(
-        df["ptf_try"], df["predicted_smf"], df["sigma"])
+        df["ptf_try"], df["predicted_smf"], df["sigma"], df["date"])
     df["ev_deficit_true_up"] = df["gip_vwap_try"]
     df["signal_deficit"] = np.where(
         df["ev_deficit_true_up"] < df["ev_deficit_settle"], "TRUE_UP_GIP", "LET_SETTLE")
@@ -139,7 +139,7 @@ def run_backtest(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
     df["realized_deficit_settle"], df["realized_surplus_settle"] = settlement_prices(
         df["ptf_try"], df["actual_smf"],
-        df["system_direction"] == "ENERGY_DEFICIT", df["system_direction"] == "ENERGY_SURPLUS")
+        df["system_direction"] == "ENERGY_DEFICIT", df["system_direction"] == "ENERGY_SURPLUS", df["date"])
     df["realized_deficit_true_up"] = df["gip_vwap_try"]
     df["cost_always_settle"] = df["realized_deficit_settle"]
     df["cost_always_true_up"] = df["realized_deficit_true_up"]

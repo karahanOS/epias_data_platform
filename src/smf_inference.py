@@ -20,7 +20,7 @@ import pandas as pd
 from datetime import datetime, timezone
 from config import MODEL_DIR, db
 from smf_features import build_smf_features, smf_from_gap, DIRECTION_FEATURE_COLS, DIRECTION_CLASSES
-from settlement import PRICE_CAP
+from settlement import smf_ceiling
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("SMFInference")
@@ -251,7 +251,8 @@ def _predict(artifact: dict, X: pd.DataFrame, lead_hours) -> pd.DataFrame:
         (proba, levels),
         (np.tile(deficit, (len(X), 1)), levels[:, :2]),
         (np.tile(surplus, (len(X), 1)), surplus_levels))])
-    prices = np.clip(gaps + X[["ptf_try"]].to_numpy(), 0, PRICE_CAP)
+    ptf = X[["ptf_try"]].to_numpy()
+    prices = np.clip(gaps + ptf, 0, smf_ceiling(ptf, (X.index + _TR_UTC_OFFSET).to_numpy()[:, None]))
     prices[lead_hours > PRICE_MODEL_MAX_LEAD_HOURS] = np.nan
     result[["smf_low", "smf_high", "predicted_smf", "deficit_low", "deficit_high", "surplus_low", "surplus_high"]] = prices
     result["predicted_smf"] = result["predicted_smf"].fillna(result["gip_rule_smf"])
