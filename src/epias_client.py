@@ -421,7 +421,9 @@ class EPIASClient:
             "/v1/markets/idm/data/transaction-history",
             {
                 "startDate": self._to_iso(start_date, end_of_day=False),
-                "endDate":   self._safe_end_iso(end_date),
+                # EPİAŞ caches answers per request body; the current minute and second make
+                # each body new. Same hour as _safe_end_iso, so still in the past.
+                "endDate":   f"{self._safe_end_iso(end_date)[:14]}{datetime.now():%M:%S}+03:00",
             },
         ).get("items", [])
 
