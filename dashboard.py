@@ -24,7 +24,7 @@ from plotly.subplots import make_subplots
 import streamlit as st
 import duckdb
 
-from src.settlement import expected_settlement
+from src.settlement import expected_settlement, price_caps
 
 logger = logging.getLogger(__name__)
 
@@ -115,7 +115,7 @@ MONTHS_TR = {1:"Oca",2:"Şub",3:"Mar",4:"Nis",5:"May",6:"Haz",
 DOW_TR = {1:"Paz", 2:"Pzt", 3:"Sal", 4:"Çar", 5:"Per", 6:"Cum", 7:"Cmt"}
 
 # Regulatory / threshold constants — update here when regulations change
-PTF_CAP_TRY         = 4_500  # EPDK cap effective 2026-04-04
+PTF_CAP_TRY         = int(price_caps(pd.Timestamp.now(tz="Europe/Istanbul").date())[0])  # today's cap
 SUPPLY_SHOCK_THRESH = 0.2  # outage MWh / available MWh; about 9% of days since 2023 exceed it
 ARBITRAGE_HI_THRESH = 0.05
 
@@ -557,7 +557,7 @@ elif page == "⚖️ Fiyat Analizi":
         cb3.metric("⚡ Puant (17–21)", f"{_puant:,.0f} TL")
         cb4.metric("⚠️ Sıfır Fiyat Saati", f"{_zero_cnt:,}")
         cb5.metric("🔴 Maks Tavan Yakınlık", f"%{_cap_max:.1f}",
-                   help=f"{PTF_CAP_TRY:,} TL/MWh tavan (EPDK 04.04.2026)")
+                   help=f"Her saat kendi günündeki GÖP tavanına göre; bugünkü tavan {PTF_CAP_TRY:,} TL/MWh")
 
     st.markdown("---")
 
@@ -659,7 +659,7 @@ elif page == "⚖️ Fiyat Analizi":
                 x=daily_settle["date"], y=daily_settle["surplus"],
                 name="Fazla dengesizlik fiyatı", line=dict(color="#10b981", width=1.5, dash="dot")))
             fig_settle.add_hline(y=PTF_CAP_TRY, line_dash="dash", line_color="#f59e0b",
-                annotation_text=f"Tavan {PTF_CAP_TRY:,} TL", annotation_font_color="#f59e0b")
+                annotation_text=f"Bugünkü tavan {PTF_CAP_TRY:,} TL", annotation_font_color="#f59e0b")
             dark(fig_settle, height=380,
                  title="Günlük Ort. DUY Takas Fiyatları vs PTF",
                  yaxis=dict(title="TL/MWh", gridcolor="rgba(255,255,255,0.05)"))
@@ -1962,7 +1962,7 @@ elif page == "💰 Trading Sinyalleri":
         df_live["sigma"] = df_live["predicted_direction"].map(sigma_map).fillna(overall_sigma)
 
         df_live["ev_deficit_settle"], df_live["ev_surplus_settle"] = expected_settlement(
-            df_live["ptf_try"], df_live["predicted_smf"], df_live["sigma"])
+            df_live["ptf_try"], df_live["predicted_smf"], df_live["sigma"], df_live["date"])
         df_live["signal_deficit"] = np.where(
             df_live["gip_typical_try"] < df_live["ev_deficit_settle"], "GİP'te Kapat", "SMF'de Bırak")
         df_live["signal_surplus"] = np.where(
