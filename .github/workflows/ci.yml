@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python:
+    name: Lint + tests (Python 3.8, Airflow 2.8.0)
+    # Matches the production image (apache/airflow:2.8.0 -> Python 3.8).
+    runs-on: ubuntu-22.04
+    env:
+      AIRFLOW_HOME: ${{ github.workspace }}/.airflow
+      AIRFLOW__CORE__DAGS_FOLDER: ${{ github.workspace }}/dags
+      AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.8"
+          cache: pip
+          cache-dependency-path: .github/workflows/ci.yml
+
+      - name: Install
+        run: |
+          pip install "apache-airflow==2.8.0" apache-airflow-providers-google pandas requests pytest \
+            --constraint https://raw.githubusercontent.com/apache/airflow/constraints-2.8.0/constraints-3.8.txt
+          pip install ruff
+
+      - name: Lint
+        run: ruff check .
+
+      - name: Byte-compile on Python 3.8
+        run: python -m compileall -q dags src
+
+      - name: Init Airflow metadata DB
+        run: airflow db migrate
+
+      - name: Tests (incl. DAG import test)
+        run: python -m pytest -q tests
+
+  dbt:
+    name: dbt parse (dbt 1.7, as in production)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+          cache: pip
+          cache-dependency-path: .github/workflows/ci.yml
+
+      - name: Install
+        run: pip install "dbt-core<1.8.0" "dbt-bigquery<1.8.0"
+
+      - name: Parse project
+        working-directory: epias_dbt
+        # Parsing needs a profile but never connects, so oauth with no credentials is enough.
+        run: |
+          mkdir -p "$RUNNER_TEMP/dbt"
+          cat > "$RUNNER_TEMP/dbt/profiles.yml" <<'EOF'
+          epias_dbt:
+            target: ci
+            outputs:
+              ci:
+                type: bigquery
+                method: oauth
+                project: epias-data-platform
+                dataset: epias_gold
+                location: EU
+                threads: 1
+          EOF
+          dbt deps --profiles-dir "$RUNNER_TEMP/dbt"
+          dbt parse --profiles-dir "$RUNNER_TEMP/dbt" --no-partial-parse
