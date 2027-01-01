@@ -107,6 +107,7 @@ epias_data_platform/
 │                                      #  her staging modeli için dbt test coverage
 ├── scripts/                          # fill_gap.py, backfill_fx_rates.py ve GCP'den geçişte
 │                                      #  kullanılan tek seferlik script'ler
+├── research/thesis_data/                    # Tez: dondurulmuş veri kopyası, kapsam raporu, veri sözlüğü
 ├── docs/
 │   └── epias_openapi.yaml            # EPIAŞ API OpenAPI şeması
 ├── models/                           # SMF walk-forward / ablation / karşılaştırma sonuç CSV'leri
