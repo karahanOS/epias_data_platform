@@ -69,6 +69,7 @@ def test_freeze_stops_at_cutoff_and_leaves_the_lake_untouched(lake, tmp_path):
     changed = snap / "bronze/smf/2026-01-01.parquet"
     changed.chmod(0o644)
     changed.write_bytes(b"x")
+    (snap / "models/m.joblib").chmod(0o644)  # Windows does not delete read-only files
     (snap / "models/m.joblib").unlink()
     assert freeze_snapshot.verify(snap) == ["changed bronze/smf/2026-01-01.parquet", "missing models/m.joblib"]
     with pytest.raises(SystemExit, match="never overwritten"):
