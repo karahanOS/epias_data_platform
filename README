@@ -2,7 +2,7 @@
 
 Türkiye elektrik piyasası verilerini uçtan uca işleyen, Docker Compose ile tek makinede çalışan bir veri mühendisliği ve araştırma projesi. Veri ambarı DuckDB'dir; bulut hizmeti olarak yalnızca dashboard kullanılır.
 
-**[📁 Veri Kaynağı: EPIAŞ Şeffaflık Platformu](https://seffaflik.epias.com.tr/)** | **[📊 Dashboard: Enerji Analitiği (Streamlit)](https://epiasdataplatform.streamlit.app/)**
+**[📁 Veri Kaynağı: EPIAŞ Şeffaflık Platformu](https://seffaflik.epias.com.tr/)** | **📊 Dashboard: Enerji Analitiği (Streamlit; canlı yayını maliyet nedeniyle durduruldu, yerelde çalıştırılabilir)**
 
 ---
 
@@ -150,7 +150,7 @@ Neden Silver'da numerik kolonlar DOUBLE? Bronze API yanıtları bazen tamsayı, 
 ## 🔗 Servisler ve Erişim
 
 - Airflow UI: localhost:8080 (yalnızca yerel; sunucuda `ssh -L 8080:localhost:8080` ile erişilir)
-- Streamlit Dashboard: canlı ortamda [epiasdataplatform.streamlit.app](https://epiasdataplatform.streamlit.app/) (Streamlit Community Cloud); yerelde localhost:8501
+- Streamlit Dashboard: canlı yayını (Streamlit Community Cloud) maliyet nedeniyle durduruldu; yerelde localhost:8501
 
 ---
 
